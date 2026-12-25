@@ -1,6 +1,7 @@
 //! HTTP client used by the akc CLI.
 
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -45,15 +46,24 @@ fn request_builder(
     Ok(client.request(method, &url).bearer_auth(&endpoint.token))
 }
 
+fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut current = err;
+    while let Some(next) = current.source() {
+        current = next;
+    }
+    current.to_string()
+}
+
 fn send(request: reqwest::blocking::RequestBuilder, endpoint: &Endpoint) -> Result<Response> {
     match request.send() {
         Ok(response) => Ok(response),
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "cannot reach akc server at {} (check `server_url` and that the service is running)",
+        Err(err) => {
+            let cause = root_cause(&err);
+            bail!(
+                "cannot reach akc server at {}: {cause} (check `server_url` and that the service is running)",
                 endpoint.server_url
             )
-        }),
+        }
     }
 }
 
@@ -80,6 +90,7 @@ fn check(response: Response) -> Result<Response> {
 }
 
 fn secret_path(name: &str) -> Result<String> {
+    crate::db::validate_name(name)?;
     let mut url = reqwest::Url::parse("http://placeholder/v1/secrets")
         .context("failed to build secret URL")?;
     url.path_segments_mut()
@@ -136,6 +147,8 @@ pub fn list(endpoint: &Endpoint, filter: &[String], json: bool) -> Result<()> {
 
     if json {
         println!("{}", serde_json::to_string_pretty(&names)?);
+    } else if names.is_empty() && std::io::stdout().is_terminal() {
+        println!("no secrets stored");
     } else {
         for name in names {
             println!("{name}");
@@ -144,25 +157,29 @@ pub fn list(endpoint: &Endpoint, filter: &[String], json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn set(endpoint: &Endpoint, name: &str, value: &str) -> Result<()> {
+pub fn set(endpoint: &Endpoint, name: &str, value: &str, json: bool) -> Result<()> {
     let client = make_client(endpoint)?;
     let path = secret_path(name)?;
     let request = request_builder(&client, endpoint, reqwest::Method::PUT, &path)?
         .json(&json!({ "value": value }));
     check(send(request, endpoint)?)?;
+    if json {
+        println!("{}", json!({ "status": "ok", "name": name }));
+    }
     Ok(())
 }
 
-pub fn delete_many(endpoint: &Endpoint, names: &[String]) -> Result<()> {
+pub fn delete_many(endpoint: &Endpoint, names: &[String], json: bool) -> Result<()> {
+    for name in names {
+        crate::db::validate_name(name)?;
+    }
     let client = make_client(endpoint)?;
-    let request = request_builder(
-        &client,
-        endpoint,
-        reqwest::Method::POST,
-        "/v1/secrets/delete",
-    )?
-    .json(&json!({ "names": names }));
+    let request = request_builder(&client, endpoint, reqwest::Method::POST, "/v1/delete")?
+        .json(&json!({ "names": names }));
     check(send(request, endpoint)?)?;
+    if json {
+        println!("{}", json!({ "status": "ok", "names": names }));
+    }
     Ok(())
 }
 

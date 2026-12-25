@@ -67,6 +67,7 @@ KEY="$WORK/master.key"
 printf 'test-pass-123\n' > "$KEY"
 chmod 600 "$KEY"
 printf 'server_url = http://127.0.0.1:%s\ntoken = %s\n' "$PORT" "$TOKEN" > "$AKC_CONFIG_DIR/config"
+chmod 600 "$AKC_CONFIG_DIR/config"
 
 SERVER_LOG="$WORK/server.log"
 "$AKC" --serve --db "$DB" --key-file "$KEY" --token "$TOKEN" --listen "127.0.0.1:$PORT" >"$SERVER_LOG" 2>&1 &
@@ -103,11 +104,30 @@ run_akc --status --json
 assert_true "status --json is machine readable" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
+# --- API error contract (curl when available) ---
+if command -v curl >/dev/null 2>&1; then
+    http_probe() {
+        local out="$WORK/http-probe"
+        local code
+        code=$(curl -s -o "$out" -w '%{http_code}' "$@")
+        printf '%s|%s' "$code" "$(cat "$out")"
+    }
+    probe=$(http_probe -X PUT -H 'Content-Type: application/json' --data '{bad' "http://127.0.0.1:$PORT/v1/secrets/auth_before_body")
+    assert_true "auth runs before JSON body parsing" \
+        "$([[ "$probe" == 401\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+    probe=$(http_probe -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data '{bad' "http://127.0.0.1:$PORT/v1/secrets/malformed")
+    assert_true "malformed JSON returns JSON error" \
+        "$([[ "$probe" == 400\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+    probe=$(http_probe -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/plain' --data 'x' "http://127.0.0.1:$PORT/v1/secrets/wrongtype")
+    assert_true "wrong content type returns JSON error" \
+        "$([[ "$probe" == 415\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+fi
+
 # --- set / get ---
-run_akc zeta --set "last-value"
+run_akc zeta --set="last-value"
 assert_true "set stores a value" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc alpha --set "first-value"
-run_akc alpha --set "updated-value"
+run_akc alpha --set="first-value"
+run_akc alpha --set="updated-value"
 run_akc alpha
 assert_true "set overwrites and get returns the latest" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "updated-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
@@ -118,11 +138,11 @@ run_akc
 assert_true "get with no name fails" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- value normalization ---
-run_akc padded --set "  padded-value  "
+run_akc padded --set="  padded-value  "
 run_akc padded
 assert_true "set strips surrounding whitespace" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "padded-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc blank --set "   "
+run_akc blank --set="   "
 assert_true "blank value is rejected with an explanation" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"whitespace is removed"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc blank
@@ -177,6 +197,32 @@ assert_true "--drop is an alias for --delete" "$([[ $EXIT_CODE -eq 0 ]] && echo 
 run_akc padded --remove --yes
 assert_true "--remove is an alias for --delete" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
+run_akc --set ORDER_NAME secret-value
+assert_true "flag-first --set is rejected, not silently mis-stored" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"exactly one NAME"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc DASH_KEY --set=-leading-dash
+run_akc DASH_KEY
+assert_true "leading-dash literal value round-trips" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "-leading-dash" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc delete --set=delete-value
+run_akc delete
+assert_true "secret literally named delete can be fetched" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "delete-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc ..
+assert_true "invalid dot names are rejected" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"must not be"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --status extra
+assert_true "status rejects stray secret names" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc MISSING_JSON --json
+assert_true "runtime errors are JSON with --json" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *'"error"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc JSON_SET --set=json-value --json
+assert_true "set --json emits a JSON result" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc JSON_SET --delete --yes --json
+assert_true "delete --json emits a JSON result" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+
 # --- argument validation ---
 run_akc --list --set
 assert_true "conflicting command flags are rejected" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
@@ -196,6 +242,40 @@ run_akc --server "http://127.0.0.1:1" alpha
 assert_true "unreachable server gives an actionable error" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"cannot reach akc server"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
+# --- TLS path (Unix, when openssl is available) ---
+if command -v openssl >/dev/null 2>&1; then
+    TLS_DIR="$WORK/tls-fixture"
+    mkdir -p "$TLS_DIR/tls"
+    printf 'tls-master-pass-123456\n' > "$TLS_DIR/master.key"
+    printf 'tls-token-0123456789abcdef\n' > "$TLS_DIR/token"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TLS_DIR/tls/ca.key" -out "$TLS_DIR/tls/ca.pem" -days 30 -subj '/CN=akc test CA' >/dev/null 2>&1
+    openssl req -newkey rsa:2048 -nodes -keyout "$TLS_DIR/tls/key.pem" -out "$TLS_DIR/tls/req.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
+    printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$TLS_DIR/tls/ext.cnf"
+    openssl x509 -req -in "$TLS_DIR/tls/req.csr" -CA "$TLS_DIR/tls/ca.pem" -CAkey "$TLS_DIR/tls/ca.key" -CAcreateserial -out "$TLS_DIR/tls/cert.pem" -days 30 -extfile "$TLS_DIR/tls/ext.cnf" >/dev/null 2>&1
+    TLS_PORT=$((PORT + 1000))
+    "$AKC" --serve --db "$TLS_DIR/akc.db" --key-file "$TLS_DIR/master.key" --token "tls-token-0123456789abcdef" --listen "127.0.0.1:$TLS_PORT" --tls-cert "$TLS_DIR/tls/cert.pem" --tls-key "$TLS_DIR/tls/key.pem" >"$TLS_DIR/server.log" 2>&1 &
+    TLS_PID=$!
+    mkdir -p "$TLS_DIR/cfg"
+    printf 'server_url = https://127.0.0.1:%s\ntoken = tls-token-0123456789abcdef\nca_cert = %s\n' "$TLS_PORT" "$TLS_DIR/tls/ca.pem" > "$TLS_DIR/cfg/config"
+    chmod 600 "$TLS_DIR/cfg/config"
+    TLS_READY=0
+    for _ in $(seq 1 20); do
+        EXIT_CODE=0
+        AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --status >/dev/null 2>&1 && TLS_READY=1 && break
+        sleep 1
+    done
+    assert_true "TLS server starts and validates the private CA" "$([[ $TLS_READY -eq 1 ]] && echo 0 || echo 1)" "$(cat "$TLS_DIR/server.log" 2>/dev/null)"
+    if [[ $TLS_READY -eq 1 ]]; then
+        AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" TLS_KEY --set="tls-value" >/dev/null 2>&1
+        TLS_GET=$(AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" TLS_KEY 2>/dev/null)
+        assert_true "TLS set/get round-trips" "$([[ "$TLS_GET" == "tls-value" ]] && echo 0 || echo 1)" "$TLS_GET"
+        bad_ca=$(AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --ca-cert "$TLS_DIR/tls/ca.key" --status 2>&1)
+        assert_true "a bad CA certificate is rejected" "$([[ -n "$bad_ca" ]] && echo 0 || echo 1)" "$bad_ca"
+    fi
+    kill "$TLS_PID" 2>/dev/null || true
+    wait "$TLS_PID" 2>/dev/null || true
+fi
+
 # --- data at rest is encrypted ---
 assert_true "database exists" "$([[ -f "$DB" ]] && echo 0 || echo 1)" "no $DB"
 if grep -aq "updated-value" "$DB" 2>/dev/null; then
@@ -207,7 +287,7 @@ fi
 # --- concurrent writers ---
 RACE_PIDS=()
 for i in $(seq 1 6); do
-    "$AKC" "race$i" --set "value$i" &
+    "$AKC" "race$i" --set="value$i" &
     RACE_PIDS+=($!)
 done
 for pid in "${RACE_PIDS[@]}"; do

@@ -1,6 +1,8 @@
 //! Where the client finds the server, token, and optional CA certificate.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
 use zeroize::Zeroizing;
@@ -38,6 +40,8 @@ impl Config {
                 return Err(err).with_context(|| format!("cannot read {}", path.display()));
             }
         };
+        #[cfg(unix)]
+        warn_if_others_can_read(path, "config");
 
         let mut config = Config::default();
         for (index, line) in text.lines().enumerate() {
@@ -72,30 +76,79 @@ impl Config {
         token: Option<&str>,
         ca_cert: Option<&Path>,
     ) -> Result<Endpoint> {
+        let hint = config_path_hint();
         let server_url = server
             .map(str::to_string)
             .or_else(|| self.server_url.clone())
-            .context(
-                "no server configured: set `server_url` and `token` in ~/.config/akc/config, or pass --server and --token (see `akc --help`)",
-            )?;
+            .with_context(|| {
+                format!(
+                    "no server configured: set `server_url` and `token` in {hint} (or AKC_CONFIG_DIR), or pass --server and --token"
+                )
+            })?;
         let token = token
             .map(str::to_string)
             .or_else(|| self.token.clone())
-            .context("no token configured: set `token` in ~/.config/akc/config, or pass --token")?;
-        ensure!(
-            !server_url.trim().is_empty(),
-            "server_url must not be empty"
-        );
+            .with_context(|| {
+                format!(
+                    "no token configured: set `token` in {hint} (or AKC_CONFIG_DIR), or pass --token"
+                )
+            })?;
+        let server_url = validate_server_url(&server_url)?;
         ensure!(!token.is_empty(), "token must not be empty");
-        let server_url = server_url.trim_end_matches('/').to_string();
         let ca_cert = ca_cert
             .map(Path::to_path_buf)
             .or_else(|| self.ca_cert.clone());
+        if let Some(path) = ca_cert.as_deref() {
+            ensure!(
+                path.is_file(),
+                "CA certificate not found: {}",
+                path.display()
+            );
+        }
         Ok(Endpoint {
             server_url,
             token,
             ca_cert,
         })
+    }
+}
+
+pub fn validate_server_url(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    ensure!(!raw.is_empty(), "server_url must not be empty");
+    let parsed = reqwest::Url::parse(raw)
+        .with_context(|| format!("invalid server_url `{raw}`: expected https://host:port"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let host = parsed
+                .host_str()
+                .context("invalid server_url: missing host")?;
+            let bare_host = host.trim_matches(['[', ']']);
+            let is_loopback = bare_host.eq_ignore_ascii_case("localhost")
+                || IpAddr::from_str(bare_host)
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            ensure!(
+                is_loopback,
+                "refusing plaintext HTTP to non-loopback server `{raw}`; use https://"
+            );
+        }
+        scheme => bail!("invalid server_url `{raw}`: unsupported scheme `{scheme}` (use https://)"),
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+fn config_path_hint() -> String {
+    if std::env::var_os("AKC_CONFIG_DIR").is_some() {
+        return config_dir()
+            .map(|dir| dir.join("config").display().to_string())
+            .unwrap_or_else(|| "config".to_string());
+    }
+    if cfg!(windows) {
+        "%APPDATA%\\akc\\config".to_string()
+    } else {
+        "~/.config/akc/config".to_string()
     }
 }
 
@@ -139,32 +192,35 @@ fn expand(value: &str) -> PathBuf {
     }
 }
 
-/// Read the master key from a file.
-///
-/// Only the trailing newline is stripped. Spaces are legitimate key material
-/// and must survive, so a key written by `printf` behaves identically to one
-/// written by `echo`.
+/// Read a key file. Only its trailing newline is stripped; spaces are legitimate
+/// key material and must survive.
 pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read key file {}", path.display()))?;
     #[cfg(unix)]
-    warn_if_others_can_read(path);
+    warn_if_others_can_read(path, "key file");
     let key = raw.strip_suffix('\n').unwrap_or(&raw);
     let key = key.strip_suffix('\r').unwrap_or(key);
     ensure!(!key.is_empty(), "key file {} is empty", path.display());
+    if key.len() < 16 {
+        eprintln!(
+            "warning: key file {} is short ({} characters); use at least 32 random bytes",
+            path.display(),
+            key.len()
+        );
+    }
     Ok(Zeroizing::new(key.to_string()))
 }
 
-/// The master key is the whole security boundary, so a mode that lets other
-/// local users read it is worth saying out loud.
+/// Warn when a credential/config file is readable by other local users.
 #[cfg(unix)]
-fn warn_if_others_can_read(path: &Path) {
+pub(crate) fn warn_if_others_can_read(path: &Path, label: &str) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(metadata) = std::fs::metadata(path) {
         let mode = metadata.permissions().mode();
         if mode & 0o077 != 0 {
             eprintln!(
-                "warning: key file {} is readable by other users (mode {:03o}); run `chmod 600 {}`",
+                "warning: {label} {} is readable by other users (mode {:03o}); run `chmod 600 {}`",
                 path.display(),
                 mode & 0o777,
                 path.display()
@@ -275,6 +331,44 @@ mod tests {
             .endpoint(Some("https://host:8787/"), Some("t"), None)
             .unwrap();
         assert_eq!(ep.server_url, "https://host:8787");
+    }
+
+    #[test]
+    fn plain_http_is_only_allowed_on_loopback() {
+        assert_eq!(
+            validate_server_url("http://127.0.0.1:8787").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_server_url("http://localhost:8787/").unwrap(),
+            "http://localhost:8787"
+        );
+        assert_eq!(
+            validate_server_url("http://[::1]:8787").unwrap(),
+            "http://[::1]:8787"
+        );
+        let err = validate_server_url("http://192.168.0.250:8787")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing plaintext HTTP"), "{err}");
+        let err = validate_server_url("not-a-url").unwrap_err().to_string();
+        assert!(err.contains("invalid server_url"), "{err}");
+        let err = validate_server_url("ftp://host").unwrap_err().to_string();
+        assert!(err.contains("unsupported scheme"), "{err}");
+    }
+
+    #[test]
+    fn endpoint_rejects_missing_ca_file() {
+        let config = Config::default();
+        let err = config
+            .endpoint(
+                Some("https://host:8787"),
+                Some("t"),
+                Some(Path::new("/nonexistent/ca.pem")),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CA certificate not found"), "{err}");
     }
 
     #[test]

@@ -82,11 +82,11 @@ try {
     Assert-True "status --json is machine readable" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"') $r.Output
 
     # --- set / get ---
-    $r = Invoke-Akc @("zeta", "--set", "last-value")
+    $r = Invoke-Akc @("zeta", "--set=last-value")
     Assert-True "set stores a value" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("alpha", "--set", "first-value")
+    $r = Invoke-Akc @("alpha", "--set=first-value")
     Assert-True "set adds a second secret" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("alpha", "--set", "updated-value")
+    $r = Invoke-Akc @("alpha", "--set=updated-value")
     Assert-True "set overwrites an existing secret" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("alpha")
     Assert-True "get returns the value" ($r.ExitCode -eq 0 -and $r.Output -eq "updated-value") $r.Output
@@ -96,10 +96,10 @@ try {
     Assert-True "get with no name fails" ($r.ExitCode -ne 0) $r.Output
 
     # --- value normalization ---
-    $r = Invoke-Akc @("padded", "--set", "  padded-value  ")
+    $r = Invoke-Akc @("padded", "--set=  padded-value  ")
     $r = Invoke-Akc @("padded")
     Assert-True "set strips padding" ($r.ExitCode -eq 0 -and $r.Output -eq "padded-value") $r.Output
-    $r = Invoke-Akc @("blank", "--set", "   ")
+    $r = Invoke-Akc @("blank", "--set=   ")
     Assert-True "blank value is rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be empty") $r.Output
     Assert-True "empty-value error explains the rule" ($r.Output -match "whitespace is removed") $r.Output
     $r = Invoke-Akc @("blank")
@@ -148,7 +148,28 @@ try {
     $r = Invoke-Akc @("padded", "--remove", "--yes")
     Assert-True "--remove is an alias for --delete" ($r.ExitCode -eq 0) $r.Output
 
-    # --- validation ---
+    $r = Invoke-Akc @("--set", "ORDER_NAME", "secret-value")
+    Assert-True "flag-first --set is rejected, not silently mis-stored" ($r.ExitCode -ne 0 -and $r.Output -match "exactly one NAME") $r.Output
+    $r = Invoke-Akc @("DASH_KEY", "--set=-leading-dash")
+    Assert-True "literal values may start with a dash via --set=VALUE" ($r.ExitCode -eq 0) $r.Output
+    $r = Invoke-Akc @("DASH_KEY")
+    Assert-True "leading-dash value round-trips" ($r.ExitCode -eq 0 -and $r.Output -eq "-leading-dash") $r.Output
+    $r = Invoke-Akc @("delete", "--set=delete-value")
+    Assert-True "a secret may literally be named delete" ($r.ExitCode -eq 0) $r.Output
+    $r = Invoke-Akc @("delete")
+    Assert-True "secret named delete can be fetched" ($r.ExitCode -eq 0 -and $r.Output -eq "delete-value") $r.Output
+    $r = Invoke-Akc @("..")
+    Assert-True "invalid dot names are rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be") $r.Output
+    $r = Invoke-Akc @("--status", "extra")
+    Assert-True "status rejects stray secret names" ($r.ExitCode -ne 0) $r.Output
+    $r = Invoke-Akc @("MISSING_JSON", "--json")
+    Assert-True "runtime errors are JSON with --json" ($r.ExitCode -ne 0 -and $r.Output -match '"error"') $r.Output
+    $r = Invoke-Akc @("JSON_SET", "--set=json-value", "--json")
+    Assert-True "set --json emits a JSON result" ($r.ExitCode -eq 0 -and $r.Output -match '"status"') $r.Output
+    $r = Invoke-Akc @("JSON_SET", "--delete", "--yes", "--json")
+    Assert-True "delete --json emits a JSON result" ($r.ExitCode -eq 0 -and $r.Output -match '"status"') $r.Output
+
+    # --- argument validation ---
     $r = Invoke-Akc @("--list", "--set")
     Assert-True "conflicting command flags are rejected" ($r.ExitCode -ne 0) $r.Output
     $r = Invoke-Akc @("a", "b", "--set")
@@ -185,7 +206,7 @@ try {
         Start-Job -ScriptBlock {
             param($exePath, $cfg, $name, $value)
             $env:AKC_CONFIG_DIR = $cfg
-            & $exePath $name --set $value 2>&1 | Out-Null
+            & $exePath $name --set=$value 2>&1 | Out-Null
         } -ArgumentList $exe, $cfgDir, "race$n", "value$n"
     }
     $null = $jobs | Wait-Job -Timeout 120

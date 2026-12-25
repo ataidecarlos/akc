@@ -2,6 +2,10 @@
 name = "akc"
 version = "6.0.0"
 edition = "2024"
+description = "Minimal encrypted secret store for AI agents and humans"
+license = "MIT"
+repository = "https://github.com/ataidecarlos/akc"
+authors = ["ataidecarlos"]
 
 [dependencies]
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
@@ -30,3 +34,11 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Argon2 is only used a few times per test, but at debug speed it dominates
+# the test suite; optimize just that dependency for tests and dev binaries.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3

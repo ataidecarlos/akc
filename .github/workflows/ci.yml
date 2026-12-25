@@ -47,3 +47,34 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./test/test.ps1
+
+  docker:
+    name: docker build + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t akc:ci .
+
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/akc-ci"
+          mkdir -p "$D/tls"
+          printf 'synthetic-master-key\n' > "$D/master.key"
+          printf 'synthetic-token-0123456789\n' > "$D/token"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/tls/ca.key" -out "$D/tls/ca.pem" -days 1 -subj '/CN=akc ci CA' >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -keyout "$D/tls/key.pem" -out "$D/tls/req.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
+          printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$D/tls/ext.cnf"
+          openssl x509 -req -in "$D/tls/req.csr" -CA "$D/tls/ca.pem" -CAkey "$D/tls/ca.key" -CAcreateserial -out "$D/tls/cert.pem" -days 1 -extfile "$D/tls/ext.cnf" >/dev/null 2>&1
+          chmod 777 "$D"
+          chmod 644 "$D/master.key" "$D/token" "$D/tls/cert.pem" "$D/tls/key.pem"
+          mkdir -p "$D/keys" && cp "$D/master.key" "$D/keys/master.key" && chmod 644 "$D/keys/master.key"
+          docker run -d --name akc-ci -p 127.0.0.1:18799:8787 -v "$D:/data" -v "$D/keys:/keys" akc:ci
+          for i in $(seq 1 30); do
+            if curl -sf --cacert "$D/tls/ca.pem" https://127.0.0.1:18799/v1/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf --cacert "$D/tls/ca.pem" https://127.0.0.1:18799/v1/healthz
+          docker rm -f akc-ci

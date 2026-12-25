@@ -18,14 +18,16 @@ and humans.
 - **Encryption at rest in SQLite**: random data key wrapped by the configured
   master key file; secret names (HMAC-indexed) and values encrypted with
   AES-256-GCM.
-- **Audit history**: `secret_history` records every set/delete in the same
-  transaction as the mutation.
+- **Schema versioning and migrations**: schema version is validated on open;
+  v1 databases migrate automatically to v2. Partial/legacy metadata fails closed
+  rather than reinitializing the data key.
+- **Re-keying and imports**: `akc --rekey` re-wraps the data key under a new
+  master key; `akc --import-vault` imports atomically into a fresh database and
+  supports a separate old vault key (`--vault-key-file`).
 - **Client config**: `server_url`, `token`, optional `ca_cert`, with
   `--server`/`--token`/`--ca-cert` and `AKC_SERVER_URL`/`AKC_TOKEN`/`AKC_CA_CERT`
   overrides.
 - **`akc --status`**: human-readable and `--json` server status.
-- **`akc --import-vault`**: one-time import of legacy single-file vaults into
-  the SQLite database.
 - **Linux container**: multi-stage Dockerfile, healthcheck, non-root user, and
   a GHCR image workflow.
 
@@ -35,7 +37,33 @@ and humans.
   migration instructions.
 - The CLI keeps the agent-facing operations (`get`, `set`, `delete`, `list`,
   `--json`) and clearer help/error output.
-- Integration suites now exercise a real local server on Linux/macOS and Windows.
+- `--set=VALUE` requires the `=`; space-separated `--set NAME VALUE` is rejected
+  instead of silently shifting the name/value pair. Stdin is the documented
+  agent path; leading-dash values work with `--set=-value`.
+- **Transport is fail-closed:** the server refuses non-loopback plaintext HTTP;
+  the client refuses non-loopback `http://` URLs. Loopback HTTP remains allowed
+  for local tests with a warning.
+- **Deletes no longer retain values:** `secret_history` is removed (and dropped
+  on v1 migration with `secure_delete` + `VACUUM` + WAL truncate); `--delete`
+  removes the current row and checkpoints the WAL.
+- **Errors/JSON contract:** auth runs before request-body parsing; API errors
+  (including malformed JSON/body limits) are JSON with matching statuses.
+  Runtime CLI errors with `--json` are JSON on stderr; `set`/`delete` support
+  `--json` output.
+- **Secret names:** `.` and `..` are rejected client/server; the bulk-delete
+  route moved to `/v1/delete` so a secret literally named `delete` works.
+- **Healthcheck** performs a DB query and returns 503 if the database is
+  unavailable.
+- **Container defaults** keep the master key in `/keys/master.key` (separate
+  from `/data`), include the `sqlite` CLI for safe backups, and require
+  documented ownership (`99:100`). README quickstart uses generic placeholders
+  and includes key/TLS generation, permission and backup/restore instructions.
+- **Help/errors:** config example is parseable, platform-correct config paths and
+  `AKC_CONFIG_DIR` appear in errors, transport errors are collapsed, invalid
+  URLs are rejected when resolving the endpoint, and options are grouped in
+  `--help`. Permission warnings cover config, token, key and TLS key files.
+- Added MIT `LICENSE`, Cargo metadata, CI Docker build/smoke job, TLS integration
+  coverage on Unix, and corrected GHCR `latest` tagging.
 
 ### Removed
 

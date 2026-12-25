@@ -4,18 +4,21 @@
 
 akc uses a two-tier testing approach:
 
-1. **Unit tests** (`cargo test`) — isolated module tests: crypto, SQLite encryption,
-   history, all-or-nothing deletes, config parsing, and upgrade checksum verification.
-2. **Integration tests** (`test/test.ps1` or `test/test.sh`) — start a real `akc --serve`
-   process with a temporary SQLite database and exercise the CLI end to end:
-   status, get/set/delete/list, stdin values, JSON output, filters, aliases,
-   failed operations leaving state untouched, auth failures, unreachable server
-   errors, encrypted-at-rest checks, and concurrent writers.
+1. **Unit tests** (`cargo test`) — isolated module tests: crypto, SQLite
+   encryption, schema migration/validation, atomic delete/import, rekeying,
+   config/URL validation, server listen policy, and upgrade checksum verification.
+2. **Integration tests** (`test/test.ps1` or `test/test.sh`) — start a real
+   `akc --serve` process with a temporary SQLite database and exercise the CLI
+   end to end: status, get/set/delete/list, stdin values, `--set=VALUE`,
+   `--json` reads/writes/errors, filters, aliases, failed operations leaving
+   state untouched, auth failures, unreachable server errors, encrypted-at-rest
+   checks, API error contract (Unix), TLS with a private CA (Unix), and
+   concurrent writers.
 
 **Core principles:**
 - Test behavior, not implementation details
 - Test failure modes and user-facing errors
-- Verify data at rest is not plaintext
+- Verify data at rest is not plaintext, and deleted ciphertext is not retained
 - Failed operations must not leave partial state
 
 ## Running tests
@@ -32,20 +35,25 @@ cargo test
 ./test/test.sh
 ```
 
-Both suites must pass before a release. CI runs unit tests and the integration
-suite on Linux, macOS, and Windows for every push and pull request.
+Both suites must pass before a release. CI runs the unit tests, integration
+suites on Linux/macOS/Windows, and a Docker build + container smoke test.
 
 ## Regression tests worth knowing about
 
 - `db::tests::database_is_encrypted_at_rest` — names and values must never be
   plaintext in the database or WAL.
-- `db::tests::delete_of_a_missing_name_removes_nothing` — deletes are atomic.
-- `db::tests::wrong_master_key_is_rejected` — opening the database with the
-  wrong key fails with a clear error.
-- `db::tests::import_vault_reads_a_legacy_store` — old akc vaults import cleanly.
-- `crypto::tests::*` — legacy container compatibility, tamper detection, and
-  bounded KDF parameters.
-- `config::tests::old_local_settings_explain_the_migration` — akc 5 configs are
-  rejected with instructions instead of being silently ignored.
+- `db::tests::delete_removes_ciphertext_not_keeps_history` — deletes must not
+  retain old values in a history table.
+- `db::tests::database_without_key_metadata_fails_closed` — a partial or
+  db-only restore must not initialize a healthy empty vault.
+- `db::tests::newer_schema_is_rejected` / `v1_database_is_migrated_and_history_removed`
+  — schema version enforcement and secure migration.
+- `db::tests::rekey_rewraps_without_losing_secrets` — key rotation preserves data.
+- `config::tests::plain_http_is_only_allowed_on_loopback` and
+  `server::tests::non_loopback_plaintext_is_rejected` — TLS is fail-closed.
+- `tests::flag_first_set_does_not_silently_store_wrong_name` — `--set` must not
+  shift name and value.
 - Integration scripts cover missing-name rollback, blank-value rejection,
-  auth failures, and concurrent writes.
+  `--set=VALUE` leading dashes, secret named `delete`, dot-name rejection,
+  JSON errors/outputs, auth failures, API error contract, TLS, and concurrent
+  writes.

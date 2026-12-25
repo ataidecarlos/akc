@@ -15,7 +15,7 @@ on:
       tag:
         description: Release tag to upload the assets to
         required: true
-        default: v5.0.0
+        default: v6.0.0
   push:
     tags:
       - "v*"

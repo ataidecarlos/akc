@@ -1,4 +1,4 @@
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use argon2::Argon2;
 use rand::RngCore;
@@ -43,9 +43,6 @@ const LEGACY_HEADER_LEN: usize = SALT_LEN + NONCE_LEN;
 
 /// AES-GCM authentication tag appended to every ciphertext.
 pub(crate) const TAG_LEN: usize = 16;
-
-/// Worst-case bytes a container adds on top of its plaintext.
-pub const MAX_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
 pub const PARAM_M_COST: u32 = 64 * 1024;
 pub const PARAM_T_COST: u32 = 3;
@@ -97,7 +94,11 @@ impl KdfParams {
     }
 }
 
-fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> anyhow::Result<[u8; KEY_LEN]> {
+pub fn derive_key(
+    password: &str,
+    salt: &[u8],
+    params: &KdfParams,
+) -> anyhow::Result<[u8; KEY_LEN]> {
     params.validate()?;
     let argon2_params =
         argon2::Params::new(params.m_cost, params.t_cost, params.p_cost, Some(KEY_LEN))
@@ -124,6 +125,47 @@ fn auth_failure() -> anyhow::Error {
     anyhow::anyhow!("wrong password or corrupted file")
 }
 
+/// Seal arbitrary bytes with a raw 256-bit key and AAD: `nonce || ciphertext`.
+/// Used by the SQLite server for per-secret encryption.
+pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Open a blob produced by [`seal`].
+pub fn open(key: &[u8; KEY_LEN], blob: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        blob.len() >= NONCE_LEN + TAG_LEN,
+        "ciphertext is truncated or corrupted"
+    );
+    let (nonce_bytes, ciphertext) = blob.split_at(NONCE_LEN);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("wrong key or corrupted data"))
+}
+
+#[cfg(test)]
 pub fn encrypt_payload_with_params(
     payload: &[u8],
     password: &str,

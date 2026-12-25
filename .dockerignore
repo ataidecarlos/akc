@@ -1,0 +1,9 @@
+target
+.git
+.github
+test
+docs
+*.md
+*.akc
+*.key
+.env

@@ -1,18 +1,16 @@
 /target
 
-# Keychain backups written by `akc init` next to the vault. These contain real
-# secrets in the clear-encrypted vault form and should never be committed.
+# Local backups and credentials never belong in git.
 *.bak
-
-# Write locks akc keeps beside a vault so two writers cannot clobber each other.
-# Ephemeral, and never worth committing.
+*.key
 *.lock
+*_old.akc
 
 # Local agent-tooling state: never part of the project.
 .claude-flow/
 .swarm/
 ruvector.db
 
-# Vera code-search index (local semantic search). Never commit the index.
+# Vera code-search index (local semantic commit index).
 .vera/
 .vera.lock

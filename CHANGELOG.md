@@ -5,6 +5,46 @@ All notable changes to akc are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.0] - 2026-12-24
+
+akc is now a small client/server secret store: a Rust HTTP service backed by
+encrypted SQLite, deployed as a Linux container, with one tiny CLI for agents
+and humans.
+
+### Added
+
+- **`akc --serve`**: HTTPS JSON API backed by SQLite (WAL). Endpoints for
+  health, status, list, get, set, and atomic multi-delete.
+- **Encryption at rest in SQLite**: random data key wrapped by the configured
+  master key file; secret names (HMAC-indexed) and values encrypted with
+  AES-256-GCM.
+- **Audit history**: `secret_history` records every set/delete in the same
+  transaction as the mutation.
+- **Client config**: `server_url`, `token`, optional `ca_cert`, with
+  `--server`/`--token`/`--ca-cert` and `AKC_SERVER_URL`/`AKC_TOKEN`/`AKC_CA_CERT`
+  overrides.
+- **`akc --status`**: human-readable and `--json` server status.
+- **`akc --import-vault`**: one-time import of legacy single-file vaults into
+  the SQLite database.
+- **Linux container**: multi-stage Dockerfile, healthcheck, non-root user, and
+  a GHCR image workflow.
+
+### Changed
+
+- Config files from akc 5 (`keychain`, `key_file`, `sync_url`) are rejected with
+  migration instructions.
+- The CLI keeps the agent-facing operations (`get`, `set`, `delete`, `list`,
+  `--json`) and clearer help/error output.
+- Integration suites now exercise a real local server on Linux/macOS and Windows.
+
+### Removed
+
+- Local vault commands and modules: `--init`, `--rotate`, `--password`,
+  `--keychain`, `--new-password`, `--new-key-file`, `--force` on init, the local
+  storage/password modules, and the local file-locking code.
+- Lock/unlock concepts from the design; the service holds the data key while it
+  runs and authenticates clients by bearer token.
+
 ## [5.0.0] - 2026-11-16
 
 akc is local-only again. The sync feature shipped in 4.1.0 is removed until it
@@ -91,7 +131,7 @@ at the end of this section.
   never appear in `argv` where any local process could read it from `ps`. A
   terminal gets a hidden prompt instead of a visible one, which would leave the
   value in the scrollback. `--set ""` is an explicitly empty value and is
-  rejected — a different thing from `--set`, and from `--set "   "`.
+  rejected ÔÇö a different thing from `--set`, and from `--set "   "`.
 - **`--rotate`**, replacing `change-password`, with `--new-key-file` and
   `--new-password` for non-interactive use. The vault is a single blob, so this
   is one re-encrypt rather than a loop over secrets, and it costs the same
@@ -102,7 +142,7 @@ at the end of this section.
   only way to run akc there was to build it.
 - **`scripts/build-release-macos.sh`**, which cross-builds all five assets from a
   Mac using `cargo-xwin` for the MSVC Windows targets and `cargo-zigbuild` for the
-  musl Linux ones — so a release no longer needs a Windows box and a WSL box.
+  musl Linux ones ÔÇö so a release no longer needs a Windows box and a WSL box.
 - **A write lock on every write**, on `<vault>.lock`, held across the whole
   read-modify-write cycle and reloading inside it. Add `*.lock` to your
   `.gitignore`.
@@ -219,7 +259,7 @@ release, so for them it is a first install rather than an upgrade.
 ### Changed
 
 - **Breaking: release assets are architecture-explicit.** `akc.exe` was a single
-  file that could only be one architecture — it was in fact ARM64 while the
+  file that could only be one architecture ÔÇö it was in fact ARM64 while the
   release README described it as "Windows x64", so x64 users received a binary
   they could not run. Assets are now `akc-windows-x86_64.exe`,
   `akc-windows-aarch64.exe`, `akc-linux-x86_64` and `akc-linux-aarch64`.

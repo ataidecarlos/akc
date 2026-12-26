@@ -5,6 +5,42 @@ All notable changes to akc are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.2] - 2026-12-26
+
+Second hardening pass from the final independent review.
+
+### Fixed
+
+- **Host-loss bootstrap safety:** `scripts/setup-server.sh` now refuses to
+  generate a new master key when a populated `akc.db` already exists (restore
+  the matching key instead), regenerates CA/server cert pairs when either the
+  public cert or private key is missing, and skips the `--init-db` hint when a
+  database already exists.
+- **`--rekey`:** refuses when the new master key equals the current key.
+- **Export collision guard:** now also protects `<db>.lock` and `-journal`;
+  root-run admin lock/WAL/SHM sidecars align ownership with the database file
+  so the non-root container user can still open them.
+- **Duplicate config keys** are rejected with a file:line error.
+- **Secret names** are capped at 256 bytes (in addition to control-character
+  rejection).
+- **Body limit error** now says `request body exceeds 1 MiB limit`.
+- **`--update --json`** is rejected explicitly instead of mixing human output
+  with JSON.
+
+### Added
+
+- **`akc --raw NAME`**: read one secret with no trailing newline (exact bytes;
+  mutually exclusive with `--json` and multi-name reads).
+
+### Changed
+
+- **Docs:** moved the agent brief below the Usage table, added a server-ready
+  wait loop and `umask 077` to the local quickstart, documented that plain
+  `akc NAME` appends a newline (use `--json`/`--raw` for exact bytes), explained
+  that the health check is schema/liveness only, and clarified inline-comment,
+  exit-code, and rekey-of-an-exposed-key limits.
+- **Image tag** default in `scripts/setup-server.sh` and README is `6.0.2`.
+
 ## [6.0.1] - 2026-12-26
 
 Hardening pass from the post-6.0.0 review.

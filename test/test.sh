@@ -180,6 +180,10 @@ if command -v curl >/dev/null 2>&1; then
     probe=$(http_probe -X DELETE "http://127.0.0.1:$PORT/v1/status")
     assert_true "wrong method returns a JSON 405" \
         "$([[ "$probe" == 405\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+    head -c 1100000 /dev/zero > "$WORK/large.bin"
+    probe=$(http_probe -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "@$WORK/large.bin" "http://127.0.0.1:$PORT/v1/secrets/oversized")
+    assert_true "oversized body names the 1 MiB limit" \
+        "$([[ "$probe" == 413\|* && "$probe" == *'1 MiB limit'* ]] && echo 0 || echo 1)" "$probe"
 fi
 
 # --- set / get ---
@@ -211,6 +215,14 @@ run_akc_set padded "  padded-value  "
 run_akc padded
 assert_true "set preserves surrounding whitespace exactly" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "  padded-value  " ]] && echo 0 || echo 1)" "[$AKC_OUTPUT]"
+printf '%s' 'raw-value' | "$AKC" rawkey --set >/dev/null 2>&1
+"$AKC" --raw rawkey > "$WORK/raw.out" 2>/dev/null
+RAW_CODE=$?
+assert_true "--raw prints exact bytes without a trailing newline" \
+    "$([[ $RAW_CODE -eq 0 && "$(cat "$WORK/raw.out")" == "raw-value" && "$(wc -c < "$WORK/raw.out" | tr -d ' ')" == "9" ]] && echo 0 || echo 1)" "$(wc -c < "$WORK/raw.out")"
+run_akc --raw rawkey --json
+assert_true "--raw rejects combination with --json" \
+    "$([[ $EXIT_CODE -eq 2 && "$AKC_OUTPUT" == *"--raw cannot be combined"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc_set blank ""
 assert_true "empty value is rejected with an explanation" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"must not be empty"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
@@ -362,6 +374,33 @@ if command -v openssl >/dev/null 2>&1; then
     fi
     kill "$TLS_PID" 2>/dev/null || true
     wait "$TLS_PID" 2>/dev/null || true
+
+    # --- setup-server.sh recovery safety ---
+    SETUP_FAIL="$WORK/setup-fail"
+    mkdir -p "$SETUP_FAIL/data/tls" "$SETUP_FAIL/keys"
+    printf 'existing-db' > "$SETUP_FAIL/data/akc.db"
+    if AKC_DIR="$SETUP_FAIL/data" AKC_KEY_DIR="$SETUP_FAIL/keys" AKC_HOST=127.0.0.1 \
+        bash scripts/setup-server.sh >"$SETUP_FAIL/out" 2>&1; then
+        SETUP_RC=0
+    else
+        SETUP_RC=$?
+    fi
+    assert_true "setup script refuses to mint a new master key beside an existing database" \
+        "$([[ $SETUP_RC -ne 0 && "$(cat "$SETUP_FAIL/out")" == *"master.key is missing"* && ! -e "$SETUP_FAIL/keys/master.key" ]] && echo 0 || echo 1)" "$(cat "$SETUP_FAIL/out")"
+    SETUP_PARTIAL="$WORK/setup-partial"
+    mkdir -p "$SETUP_PARTIAL/data/tls" "$SETUP_PARTIAL/keys"
+    printf 'partial-master-pass-1234\n' > "$SETUP_PARTIAL/keys/master.key"
+    printf 'existing-db' > "$SETUP_PARTIAL/data/akc.db"
+    cp "$TLS_DIR/tls/ca.pem" "$SETUP_PARTIAL/data/tls/ca.pem"
+    cp "$TLS_DIR/tls/cert.pem" "$SETUP_PARTIAL/data/tls/cert.pem"
+    if AKC_DIR="$SETUP_PARTIAL/data" AKC_KEY_DIR="$SETUP_PARTIAL/keys" AKC_HOST=127.0.0.1 \
+        bash scripts/setup-server.sh >"$SETUP_PARTIAL/out" 2>&1; then
+        SETUP_PARTIAL_RC=0
+    else
+        SETUP_PARTIAL_RC=$?
+    fi
+    assert_true "setup script regenerates missing TLS private keys for an existing database" \
+        "$([[ $SETUP_PARTIAL_RC -eq 0 && -f "$SETUP_PARTIAL/keys/tls/ca.key" && -f "$SETUP_PARTIAL/keys/tls/key.pem" && -f "$SETUP_PARTIAL/data/tls/cert.pem" && "$(cat "$SETUP_PARTIAL/out")" == *"Existing database found"* ]] && echo 0 || echo 1)" "$(cat "$SETUP_PARTIAL/out" 2>/dev/null)"
 fi
 
 # --- multi-token file + SIGHUP reload ---
@@ -425,6 +464,9 @@ assert_true "import-vault refuses an existing database path" \
 run_akc --rekey --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/import.key" --new-key-file "$ADMIN_DIR/rekey.key"
 assert_true "rekey output is generic and does not mention container ownership" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *"mode 600"* && "$AKC_OUTPUT" != *"99:100"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --rekey --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/rekey.key" --new-key-file "$ADMIN_DIR/rekey.key" --json
+assert_true "rekey refuses identical old and new master keys" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"must differ"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 ADMIN_PORT=$((PORT + 1700))
 "$AKC" --serve --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/rekey.key" --token "$TOKEN" --listen "127.0.0.1:$ADMIN_PORT" >"$ADMIN_DIR/server.log" 2>&1 &
 ADMIN_PID=$!

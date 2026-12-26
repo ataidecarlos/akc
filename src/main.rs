@@ -37,7 +37,7 @@ fn usage<T>(message: impl Into<String>) -> Result<T> {
     version,
     about = "Minimal encrypted secret store for AI agents",
     long_about = "akc is a tiny secret store for agents and humans.\n\nIt talks to an akc server over HTTPS. Once the config is written, agents only need `akc NAME`, `akc NAME --set` with stdin, `akc --list`, and `akc NAME --delete --yes`.",
-    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                       print one secret\n  akc --json OPENAI_API_KEY                print {\"NAME\":\"value\"}\n  printf '%s' \"$VALUE\" | akc NAME --set    store a value from stdin (agent path)\n  akc --list --json                        list secret names as JSON\n  akc OLD_KEY --delete --yes               delete without prompting\n  akc --status                             show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows;\n        AKC_CONFIG_DIR relocates the directory):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
+    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                       print one secret\n  akc --json OPENAI_API_KEY                print {\"NAME\":\"value\"} (exact bytes)\n  akc --raw OPENAI_API_KEY                 print one secret with no trailing newline\n  printf '%s' \"$VALUE\" | akc NAME --set    store a value from stdin (agent path)\n  akc --init-db --db akc.db --key-file master.key   first-run vault init\n  akc --list --json                        list secret names as JSON\n  akc OLD_KEY --delete --yes               delete without prompting\n  akc --status                             show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows;\n        AKC_CONFIG_DIR relocates the directory):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
     group(ArgGroup::new("command").args([
         "serve", "init_db", "update", "status", "set", "delete", "list", "import_vault", "export_vault", "rekey"
     ]))
@@ -98,6 +98,10 @@ struct Cli {
     /// List secret names (optionally filtered to the names given)
     #[arg(long, help_heading = "Client")]
     list: bool,
+
+    /// Print one secret with no trailing newline (requires exactly one NAME)
+    #[arg(long, help_heading = "Client")]
+    raw: bool,
 
     /// Show server status (and client version)
     #[arg(long, help_heading = "Client")]
@@ -234,6 +238,24 @@ fn print_error(err: &anyhow::Error, json: bool) {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if cli.raw {
+        if cli.json {
+            return usage("--raw cannot be combined with --json");
+        }
+        if cli.serve
+            || cli.init_db
+            || cli.update
+            || cli.status
+            || cli.list
+            || cli.set
+            || cli.delete
+            || cli.import_vault.is_some()
+            || cli.export_vault.is_some()
+            || cli.rekey
+        {
+            return usage("--raw only works when reading one secret");
+        }
+    }
     if cli.init_db {
         if !cli.names.is_empty() {
             return usage("--init-db does not take secret names");
@@ -378,6 +400,9 @@ fn run(cli: Cli) -> Result<()> {
         if !cli.names.is_empty() {
             return usage("--update does not take secret names");
         }
+        if cli.json {
+            return usage("--update does not support --json");
+        }
         return upgrade::run(cli.force, cli.yes, cli.to.as_deref());
     }
 
@@ -438,10 +463,13 @@ fn run(cli: Cli) -> Result<()> {
     if cli.names.is_empty() {
         return usage("no secret name given (run `akc --help` for examples)");
     }
+    if cli.raw && cli.names.len() != 1 {
+        return usage("--raw requires exactly one NAME");
+    }
     for name in &cli.names {
         db::validate_name(name).map_err(|err| anyhow::Error::new(UsageError(err.to_string())))?;
     }
-    client::get(&endpoint, &cli.names, cli.json)
+    client::get(&endpoint, &cli.names, cli.json, cli.raw)
 }
 
 fn resolve_server_tokens(cli: &Cli) -> Result<(Vec<String>, Option<PathBuf>)> {

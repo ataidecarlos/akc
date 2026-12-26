@@ -1,6 +1,7 @@
 //! HTTP client used by the akc CLI.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -118,7 +119,7 @@ fn secret_path(name: &str) -> Result<String> {
     Ok(url.path().to_string())
 }
 
-pub fn get(endpoint: &Endpoint, names: &[String], json: bool) -> Result<()> {
+pub fn get(endpoint: &Endpoint, names: &[String], json: bool, raw: bool) -> Result<()> {
     let client = make_client(endpoint)?;
     let mut values = Vec::with_capacity(names.len());
     for name in names {
@@ -137,6 +138,9 @@ pub fn get(endpoint: &Endpoint, names: &[String], json: bool) -> Result<()> {
             .map(|(name, value)| (name.to_string(), Value::String(value)))
             .collect();
         println!("{}", serde_json::to_string_pretty(&map)?);
+    } else if raw {
+        print!("{}", values[0].1);
+        std::io::stdout().flush()?;
     } else {
         for (_, value) in values {
             println!("{value}");

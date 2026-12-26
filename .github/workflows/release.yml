@@ -6,7 +6,7 @@ name: release
 # repository -- is the source of truth for published binaries.
 #
 # Run it by hand to (re)build an existing tag:
-#   gh workflow run release.yml -f tag=v6.0.1
+#   gh workflow run release.yml -f tag=v6.0.2
 # or by pushing a tag (the release is created if it does not exist yet).
 
 on:
@@ -15,7 +15,7 @@ on:
       tag:
         description: Release tag to upload the assets to
         required: true
-        default: v6.0.1
+        default: v6.0.2
   push:
     tags:
       - "v*"

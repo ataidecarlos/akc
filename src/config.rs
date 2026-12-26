@@ -1,5 +1,6 @@
 //! Where the client finds the server, token, and optional CA certificate.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -66,6 +67,7 @@ impl Config {
         }
 
         let mut config = Config::default();
+        let mut seen = HashSet::new();
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -82,14 +84,17 @@ impl Config {
                 );
             }
             let value = value.trim().trim_matches('"');
-            match key.trim() {
+            let key = key.trim();
+            if matches!(key, "server_url" | "token" | "ca_cert") && !seen.insert(key) {
+                bail!("{}: duplicate setting `{key}`", at());
+            }
+            match key {
                 "server_url" => config.server_url = Some(value.to_string()),
                 "token" => config.token = Some(value.to_string()),
                 "ca_cert" => config.ca_cert = Some(expand(value)),
                 "keychain" | "key_file" | "sync_url" => bail!(
-                    "{}: `{}` is from the old local akc; use `server_url`, `token` and optionally `ca_cert` instead",
-                    at(),
-                    key.trim()
+                    "{}: `{key}` is from the old local akc; use `server_url`, `token` and optionally `ca_cert` instead",
+                    at()
                 ),
                 other => bail!("{}: unknown setting `{other}`", at()),
             }
@@ -358,6 +363,15 @@ mod tests {
         let path = write_config("server_url = http://127.0.0.1:8787 # inline\n");
         let err = Config::load_from(&path).unwrap_err().to_string();
         assert!(err.contains("inline comments are not supported"), "{err}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_settings_are_rejected_with_a_line_number() {
+        let path = write_config("token = one\ntoken = two\n");
+        let err = Config::load_from(&path).unwrap_err().to_string();
+        assert!(err.contains("duplicate setting `token`"), "{err}");
+        assert!(err.contains(":2"), "{err}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

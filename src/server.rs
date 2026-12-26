@@ -63,7 +63,13 @@ where
             Json::<T>::from_request(req, state)
                 .await
                 .map_err(|rejection: JsonRejection| {
-                    ApiError::new(rejection.status(), rejection.body_text())
+                    let status = rejection.status();
+                    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        "request body exceeds 1 MiB limit".to_string()
+                    } else {
+                        rejection.body_text()
+                    };
+                    ApiError::new(status, message)
                 })?;
         Ok(ApiJson(value))
     }
@@ -275,6 +281,10 @@ pub fn import_vault(
 pub fn rekey(db_path: &Path, old_key_file: &Path, new_key_file: &Path) -> Result<()> {
     let old_master = read_key_file(old_key_file)?;
     let new_master = read_key_file(new_key_file)?;
+    ensure!(
+        old_master.as_str() != new_master.as_str(),
+        "new master key must differ from the current master key"
+    );
     let _db_lock = acquire_db_lock(db_path)?;
     let mut db = Db::open(db_path, &old_master)
         .with_context(|| format!("cannot open database {}", db_path.display()))?;
@@ -311,8 +321,8 @@ pub fn export_vault(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut sidecars = Vec::with_capacity(2);
-    for suffix in ["-wal", "-shm"] {
+    let mut sidecars = Vec::with_capacity(4);
+    for suffix in ["-wal", "-shm", "-lock", "-journal"] {
         let mut p = db_path.as_os_str().to_os_string();
         p.push(suffix);
         sidecars.push(PathBuf::from(p));
@@ -320,8 +330,10 @@ pub fn export_vault(
     let out_norm = normalize_path(export_path)?;
     let protected = [
         ("database", db_path),
-        ("database WAL", &sidecars[0]),
-        ("database SHM", &sidecars[1]),
+        ("database WAL", sidecars[0].as_path()),
+        ("database SHM", sidecars[1].as_path()),
+        ("database lock", sidecars[2].as_path()),
+        ("database journal", sidecars[3].as_path()),
         ("master key", key_file),
         ("recovery key", recovery_key_file),
     ];
@@ -422,6 +434,7 @@ fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("cannot open database lock {}", path.display()))?;
+    crate::db::align_owner_with_db(db_path, &path);
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => bail!(

@@ -14,28 +14,12 @@ $ akc --list --json
 $ akc OLD_KEY --delete --yes
 ```
 
-## Give this to an agent
-
-```markdown
-Secrets live in akc; the config file supplies server_url, token, and optional ca_cert.
-Consume without retaining: `akc NAME | <consumer>` or redirect to a file/pipe; never echo
-into chat, logs, or commits. Use `akc NAME --json` only when output is not retained.
-Write only through closed stdin (must reach EOF): `printf '%s' "$VALUE" | akc NAME --set`.
-Values are stored exactly (whitespace preserved; empty stdin rejected).
-List names: `akc --list --json`; delete: `akc NAME --delete --yes` (missing name fails).
-For names starting with `-`, put flags before `--`: `akc --set --json -- -weird`.
-Runtime errors exit 1; usage/invocation errors exit 2. With --json, errors on stderr are
-{"error":"..."} (compact; success JSON is pretty-printed). TLS trust failures name `ca_cert`;
-15s is the HTTP timeout—stdin reads wait indefinitely until EOF. JSON shapes: get
-{"NAME":"value"}, list ["NAME"], status {status,version,client_version,secrets,database},
-set/delete {"status":"ok",...}. Key order is not significant. Stop on any non-zero exit.
-```
-
 ## Try it locally in 60 seconds
 
-Get the binary from the [releases page](https://github.com/ataidecarlos/akc/releases) onto `PATH` (or run `cargo build --release --locked`; see Installation). Loopback HTTP is allowed for local testing with a warning; real deployments require TLS.
+Get the binary onto `PATH` from the [releases page](https://github.com/ataidecarlos/akc/releases) (or run `cargo build --release --locked`; see Installation). Not a password manager: no UI, no accounts, no multi-user sharing. Loopback HTTP is allowed for local testing with a warning (expected here); real deployments require TLS.
 
 ```bash
+umask 077
 mkdir -p /tmp/akc-try && cd /tmp/akc-try
 openssl rand -hex 32 > master.key && openssl rand -hex 32 > token
 chmod 600 master.key token
@@ -48,7 +32,8 @@ echo $! > server.pid
 printf 'server_url = http://127.0.0.1:8787\ntoken = %s\n' "$(cat token)" > config
 chmod 600 config
 export AKC_CONFIG_DIR=$PWD
-akc --status                                              # retry once if still starting
+for _ in $(seq 1 20); do akc --status >/dev/null 2>&1 && break; sleep 0.2; done
+akc --status
 printf '%s' 'hello' | akc GREETING --set
 akc GREETING                                              # prints: hello
 kill "$(cat server.pid)"
@@ -77,7 +62,7 @@ The bootstrap script creates the master key, token, private CA, and SAN-correct 
 git clone https://github.com/ataidecarlos/akc.git
 cd akc
 
-export AKC_IMAGE=akc:6.0.1
+export AKC_IMAGE=akc:6.0.2
 docker build -t "$AKC_IMAGE" .
 # Or use the published image:
 # export AKC_IMAGE=ghcr.io/ataidecarlos/akc:latest
@@ -120,6 +105,7 @@ Plain HTTP is only allowed on loopback; the server refuses to listen on a non-lo
 The bootstrap script created `/srv/akc/data/tls/ca.pem` (public) and `/srv/akc-keys/token` (secret). Make a mode-600 config on the first client:
 
 ```bash
+umask 077
 mkdir -p ~/.config/akc
 cp "$AKC_DIR/tls/ca.pem" ~/.config/akc/ca.pem
 chmod 644 ~/.config/akc/ca.pem
@@ -130,7 +116,7 @@ chmod 600 ~/.config/akc/config
 akc --status
 ```
 
-For another machine, copy `ca.pem` and one token over a secure channel into that machine's `~/.config/akc/`; Windows uses `%APPDATA%\akc\config`. `AKC_CONFIG_DIR` relocates the directory. `--server`, `--token`, `--ca-cert`, and `AKC_SERVER_URL`, `AKC_TOKEN`, `AKC_CA_CERT` override the config. Prefer the config file for the token—`--token` is visible in process arguments. Comments must be on their own line; inline `#` is rejected. Old local `keychain` / `key_file` / `sync_url` settings are rejected with migration instructions.
+For another machine, copy `ca.pem` and one token over a secure channel into that machine's `~/.config/akc/`; Windows uses `%APPDATA%\akc\config`. `AKC_CONFIG_DIR` relocates the directory. `--server`, `--token`, `--ca-cert`, and `AKC_SERVER_URL`, `AKC_TOKEN`, `AKC_CA_CERT` override the config. Prefer the config file for the token—`--token` is visible in process arguments. Comments must be on their own line; inline `#` after whitespace is rejected (a `#` inside a value is literal). Duplicate settings are rejected. Old local `keychain` / `key_file` / `sync_url` settings are rejected with migration instructions.
 
 On Unix, akc warns when the config, key file, token file, or TLS private key is readable by other users; fix with `chmod 600`. Warnings are suppressed under `--json` so stderr stays valid JSON.
 
@@ -138,15 +124,36 @@ On Unix, akc warns when the config, key file, token file, or TLS private key is 
 
 | Command | What it does |
 |---|---|
-| `akc NAME...` | Print the value of each name, one per line. All names resolve before anything is printed. |
+| `akc NAME...` | Print the value of each name, one per line (each gets a trailing newline). All names resolve before anything is printed. |
+| `akc --raw NAME` | Print exactly one secret with no trailing newline (exact bytes; cannot be combined with `--json` or multiple names). |
 | `printf '%s' "$VALUE" \| akc NAME --set` | Store or overwrite `NAME` from stdin (hidden prompt on a terminal; otherwise reads to EOF—stdin must be closed). The value is stored exactly as received; empty input is rejected. Use `printf '%s'` so `echo`/newline does not become part of the secret. Silent on success in text mode; use `--json` for confirmation. |
 | `akc --list [NAME...]` | List secret names, or only the named secrets that exist. Missing filter names are omitted silently. |
 | `akc NAME... --delete` | Remove one or more secrets atomically. Requires `--yes` when stdin is not a terminal; on a terminal it prompts `[y/N]` and a declined prompt exits 0. Aliases: `--drop`, `--remove`, `--rm`. |
 | `akc --status` | Show server URL, server version, client version, secret count, and database health. A version mismatch warns in text mode. |
-| `akc --json` | JSON output for all client verbs. Get → `{"NAME":"value"}`; list → `["NAME"]`; status → `{status,version,client_version,secrets,database}`; set → `{"status":"ok","name":"NAME"}`; delete → `{"status":"ok","names":[...]}`. Success JSON is pretty-printed; runtime errors exit 1 with compact `{"error":"..."}` on stderr; usage/invocation errors exit 2 (compact JSON on stderr when `--json` is present). |
-| `akc --update` | Check for and install a newer client binary from GitHub Releases. |
+| `akc --json` | JSON output for all client verbs. Get → `{"NAME":"value"}` (exact bytes); list → `["NAME"]`; status → `{status,version,client_version,secrets,database}`; set → `{"status":"ok","name":"NAME"}`; delete → `{"status":"ok","names":[...]}`. Success JSON is pretty-printed; runtime/config/missing-option errors exit 1 with compact `{"error":"..."}` on stderr; CLI argument/validation errors (clap errors, bad names, empty stdin, non-TTY delete without `--yes`) exit 2 with compact JSON on stderr when `--json` is present. |
+| `akc --update` | Check for and install a newer client binary from GitHub Releases (`--json` is rejected). |
 
-Values are stored exactly as received (no trimming); empty input is rejected. Secret names must be non-empty, not `.` or `..`, and contain no control characters (space, `/`, and Unicode are supported). For names starting with `-`, put flags before `--` (e.g. `akc --json -- -weird` or `akc --set --json -- -weird`). Client HTTP timeout is 15 seconds; `--set` reading stdin waits for EOF with no timeout. Concurrent writes are **last-writer-wins** and do not report conflicts. On Unix, warnings are suppressed under `--json` (including admin commands) so stderr stays valid JSON.
+Values are stored exactly as received (no trimming); empty input is rejected. Plain `akc NAME` appends a newline and cannot represent multi-line values unambiguously—use `akc --json NAME` field extraction or `akc --raw NAME` for exact bytes. Secret names must be 1–256 bytes, non-empty, not `.` or `..`, and contain no control characters (space, `/`, and Unicode are supported). For names starting with `-`, put flags before `--` (e.g. `akc --json -- -weird` or `akc --set --json -- -weird`). `akc --list NAME` omits missing names silently; inspect the output or use `akc NAME` to test existence. Client HTTP timeout is 15 seconds; `--set` reading stdin waits for EOF with no timeout. Concurrent writes are **last-writer-wins** and do not report conflicts. On Unix, warnings are suppressed under `--json` (including admin commands) so stderr stays valid JSON.
+
+## Give this to an agent
+
+```markdown
+Secrets live in akc; the config is `$AKC_CONFIG_DIR/config` (default `~/.config/akc/config` on
+Unix, `%APPDATA%\akc\config` on Windows) with server_url, token, and optional ca_cert.
+Consume without retaining: `akc NAME | <consumer>` or redirect to a pipe/file; never echo
+into chat, logs, or commits. For exact bytes use `akc --json NAME` (extract the field) or
+`akc --raw NAME` (no trailing newline); plain `akc NAME` appends a newline.
+Write only through closed stdin (must reach EOF; no stdin timeout): `printf '%s' "$VALUE" | akc NAME --set`.
+Values are stored exactly (whitespace preserved; empty stdin rejected).
+List names: `akc --list --json` (missing filtered names are omitted silently); delete:
+`akc NAME --delete --yes` (deleting a missing name fails; batch is atomic).
+For names starting with `-`, put flags before `--`: `akc --set --json -- -weird`.
+Exit 2 = CLI argument/validation error; exit 1 = config, missing option, or runtime/server
+error. With --json, errors on stderr are compact {"error":"..."} (success JSON is
+pretty-printed). TLS trust failures name `ca_cert`; 15s is the HTTP timeout. JSON shapes: get
+{"NAME":"value"}, list ["NAME"], status {status,version,client_version,secrets,database},
+set/delete {"status":"ok",...}. Key order is not significant. Stop on any non-zero exit.
+```
 
 ### Admin commands
 
@@ -169,7 +176,7 @@ akc --rekey --db /path/akc.db \
   --key-file /path/old-master.key --new-key-file /path/new-master.key [--json]
 ```
 
-For `--import-vault`, the old vault key defaults to `--key-file`; pass `--vault-key-file` when it differs. For `--export-vault`, the recovery key must be provided explicitly and must not equal the master key. `--rekey` only changes the key wrapping the data key; it tightens `--new-key-file` to mode `600` on Unix but does not install it. Generate the new key securely, run rekey with the server stopped, install the new key with mode `600` readable by the server user (UID `99:100` in the default container), verify startup, then remove the old key. Backups made before a rekey still need the old key.
+For `--import-vault`, the old vault key defaults to `--key-file`; pass `--vault-key-file` when it differs. For `--export-vault`, the recovery key must be provided explicitly and must not equal the master key. `--rekey` only changes the key wrapping the data key (it refuses if the new key equals the current key); it tightens `--new-key-file` to mode `600` on Unix but does not install it. It does not rotate the data key, so anyone with the old master key plus a pre-rekey database snapshot can still decrypt that snapshot—treat a leaked master key as requiring a new vault/export migration. Generate the new key securely, run rekey with the server stopped (the advisory lock refuses a live server), install the new key with mode `600` readable by the server user (UID `99:100` in the default container), verify startup, then remove the old key. Backups made before a rekey still need the old key.
 
 Off-box export backup (safe while the server is running):
 
@@ -200,15 +207,15 @@ rsync -a /backups/ /offsite/akc/
   4. Put the matching master key at `/keys/master.key`.
   5. Start the container and verify with `akc --status` and `akc --list`.
   - A DB-only restore without `kdf_salt`/`wrapped_dek` fails closed; a missing, zero-byte, or unrelated database file is refused instead of initialized empty.
-  - **Total host loss:** rerun `sudo -E ./scripts/setup-server.sh` to regenerate `/keys/token`, the TLS certificate/key, and (if needed) a new CA; then update each client's config token and, if the CA changed, copy the new `/data/tls/ca.pem` to clients. Start the container with the backed-up database and its matching master key.
+  - **Total host loss:** restore the backed-up database as `/data/akc.db` **and its matching master key** as `/keys/master.key` first; the bootstrap script refuses to mint a new master key next to an existing database. Then rerun `sudo -E ./scripts/setup-server.sh` to regenerate missing `/keys/token` and TLS materials (it regenerates CA/server cert pairs when either half is missing); update each client's config token and, if the CA changed, copy the new `/data/tls/ca.pem` to clients. Start the container.
   - **No master key, only an export:** `akc --import-vault backup.akc --db /data/akc.db --key-file /keys/master.key --vault-key-file recovery.key` creates a fresh database from the export; then start the server.
 - **Logs:** `docker logs akc` shows startup/errors and schema migration notices; secrets and tokens are never logged.
-- **Healthcheck:** `GET /v1/healthz` queries the schema tables (`meta`, `secrets`) and returns 503 if the database is unavailable. Docker health uses `--no-check-certificate` over localhost and is **DB liveness only**; monitor certificate expiry separately (`openssl x509 -enddate -noout -in /data/tls/cert.pem`).
+- **Healthcheck:** `GET /v1/healthz` queries the schema tables (`meta`, `secrets`) and returns 503 if the database is unavailable; `--status` is the same schema/row-access liveness check, not full integrity or decryption verification. Docker health uses `--no-check-certificate` over localhost and is **DB liveness only**; monitor certificate expiry separately (`openssl x509 -enddate -noout -in /data/tls/cert.pem`).
 - **Upgrade:** back up first. Rebuild or pull the new image, stop the old container, and start it against the same `/data` and `/keys`. Schema version is checked at startup; newer versions are refused and partial metadata fails closed. v1 databases migrate to v2 only after the master key is verified, and the migration prints how many legacy history rows it removed. `--serve` holds an advisory lock on `<db>.lock`; `--rekey` takes the same lock and refuses to run while the server is up.
   - Upgrading from 6.0.0 to 6.0.1: move `/data/token` to `/keys/token`, `/data/tls/key.pem` to `/keys/tls/key.pem`, and `/data/tls/ca.key` to `/keys/tls/ca.key` before starting the new container (the default paths changed so `/data` snapshots no longer contain credentials). Existing databases need no re-init.
 - **Tokens:** the token file accepts one bearer token per line; blank lines and `#` comments are ignored. Send `SIGHUP` (`docker kill -s HUP akc`) after editing to reload hashes without restarting connections; removed tokens immediately fail `unauthorized`. An empty or comment-only token file reloaded with `SIGHUP` revokes **all** clients; a missing/unreadable token file keeps the previous tokens and logs a warning. File-permission and short-token (<32 chars) warnings are emitted on startup and every reload; `--serve --token` also warns that argv is visible in `ps`. Give each device its own token. A token grants full vault access: list, read, overwrite, and delete every secret—there is no per-agent isolation or scoping.
 - **Certificates:** replace `/data/tls/cert.pem` and `/keys/tls/key.pem` before expiry and restart; update clients if the CA (`/data/tls/ca.pem`) changes.
-- **Availability:** the service is a single source of truth. If the server host is down, every `akc` call fails with a clear unreachable error (closed port is immediate; a blackholed host takes the 15 s timeout).
+- **Availability:** the service is a single source of truth. If the server host is down, every `akc` call fails with a clear unreachable error (closed port is immediate; a blackholed host takes the 15 s timeout). All database operations serialize behind one in-process mutex, so a slow/stalled disk stalls concurrent requests including health checks; the release profile uses `panic = "abort"`, so let the container restart policy (`unless-stopped`) bring it back if needed.
 
 ### API
 
@@ -216,7 +223,7 @@ All secret endpoints require `Authorization: Bearer <token>` and speak JSON. Aut
 
 | Method | Path | Body / response |
 |---|---|---|
-| `GET` | `/v1/healthz` | `{"status":"ok","version":"6.0.1"}` or `503` if DB schema/query unhealthy (unauthenticated) |
+| `GET` | `/v1/healthz` | `{"status":"ok","version":"6.0.2"}` or `503` if DB schema/query unhealthy (unauthenticated) |
 | `GET` | `/v1/status` | `{"status","version","secrets","database"}` |
 | `GET` | `/v1/secrets` | `{"names":["..."]}` |
 | `GET` | `/v1/secrets/{name}` | `{"name":"...","value":"..."}`; `404` when missing |

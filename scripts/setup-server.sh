@@ -11,7 +11,7 @@
 #   AKC_KEY_DIR   separate credentials directory: master key, token, TLS/CA
 #                 private keys (default: /srv/akc-keys)
 #   AKC_UID/AKC_GID  owner for container files (default: 99/100)
-#   AKC_IMAGE     container image tag printed in commands (default: akc:6.0.1)
+#   AKC_IMAGE     container image tag printed in commands (default: akc:6.0.2)
 set -euo pipefail
 
 AKC_HOST="${AKC_HOST:-secrets.example}"
@@ -21,7 +21,7 @@ AKC_DIR="${AKC_DIR:-/srv/akc/data}"
 AKC_KEY_DIR="${AKC_KEY_DIR:-/srv/akc-keys}"
 AKC_UID="${AKC_UID:-99}"
 AKC_GID="${AKC_GID:-100}"
-AKC_IMAGE="${AKC_IMAGE:-akc:6.0.1}"
+AKC_IMAGE="${AKC_IMAGE:-akc:6.0.2}"
 
 command -v openssl >/dev/null 2>&1 || { echo "error: openssl is required" >&2; exit 1; }
 
@@ -29,6 +29,13 @@ mkdir -p "$AKC_DIR/tls" "$AKC_KEY_DIR/tls"
 chmod 700 "$AKC_DIR" "$AKC_DIR/tls" "$AKC_KEY_DIR" "$AKC_KEY_DIR/tls"
 umask 077
 
+# Never mint a fresh master key beside an existing database: it would not
+# decrypt the restored vault and would hide the missing-key mistake.
+if [ -s "$AKC_DIR/akc.db" ] && [ ! -f "$AKC_KEY_DIR/master.key" ]; then
+  echo "error: $AKC_DIR/akc.db exists but $AKC_KEY_DIR/master.key is missing." >&2
+  echo "Restore the matching master key before running setup-server.sh; a new key cannot decrypt the existing vault." >&2
+  exit 1
+fi
 if [ ! -f "$AKC_KEY_DIR/master.key" ]; then
   openssl rand -hex 32 > "$AKC_KEY_DIR/master.key"
 fi
@@ -37,12 +44,17 @@ if [ ! -f "$AKC_KEY_DIR/token" ]; then
 fi
 chmod 600 "$AKC_KEY_DIR/master.key" "$AKC_KEY_DIR/token"
 
-if [ ! -f "$AKC_DIR/tls/ca.pem" ]; then
+regen_cert=0
+if [ ! -f "$AKC_DIR/tls/ca.pem" ] || [ ! -f "$AKC_KEY_DIR/tls/ca.key" ]; then
+  rm -f "$AKC_DIR/tls/ca.pem" "$AKC_KEY_DIR/tls/ca.key" \
+    "$AKC_DIR/tls/cert.pem" "$AKC_KEY_DIR/tls/key.pem"
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$AKC_KEY_DIR/tls/ca.key" -out "$AKC_DIR/tls/ca.pem" \
     -days 3650 -subj "/CN=akc CA" >/dev/null 2>&1
+  regen_cert=1
 fi
-if [ ! -f "$AKC_DIR/tls/cert.pem" ]; then
+if [ "$regen_cert" -eq 1 ] || [ ! -f "$AKC_DIR/tls/cert.pem" ] || [ ! -f "$AKC_KEY_DIR/tls/key.pem" ]; then
+  rm -f "$AKC_DIR/tls/cert.pem" "$AKC_KEY_DIR/tls/key.pem"
   case "$AKC_HOST" in
     \[*\]) san="IP:${AKC_HOST:1:${#AKC_HOST}-2}" ;;
     *.*.*.*) san="IP:$AKC_HOST" ;;
@@ -80,9 +92,13 @@ Server files ready:
   data: $AKC_DIR  (encrypted DB + public certs)
   keys: $AKC_KEY_DIR  (master key, token, CA/TLS private keys; keep separate from /data backups)
 
-Initialize the empty vault once (the server never creates a missing database):
-  docker run --rm -v "$AKC_DIR:/data" -v "$AKC_KEY_DIR:/keys" $AKC_IMAGE \\
-    --init-db --db /data/akc.db --key-file /keys/master.key
+$(if [ -s "$AKC_DIR/akc.db" ]; then
+  echo "Existing database found; skip --init-db and keep its matching master key."
+else
+  echo "Initialize the empty vault once (the server never creates a missing database):"
+  echo "  docker run --rm -v \"$AKC_DIR:/data\" -v \"$AKC_KEY_DIR:/keys\" $AKC_IMAGE \\"
+  echo "    --init-db --db /data/akc.db --key-file /keys/master.key"
+fi)
 
 Run the container:
   docker run -d --name akc --restart=unless-stopped \\

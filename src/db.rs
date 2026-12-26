@@ -390,8 +390,10 @@ fn load_key(conn: &Connection, master_key: &str) -> Result<LoadedKey> {
     );
 
     let mut kek = crypto::derive_key(master_key, &salt, &KdfParams::DEFAULT)?;
-    let dek_bytes = crypto::open(&kek, &wrapped, b"akc:dek:v1")
-        .map_err(|_| anyhow!("wrong master key or corrupted database"))?;
+    let dek_bytes = Zeroizing::new(
+        crypto::open(&kek, &wrapped, b"akc:dek:v1")
+            .map_err(|_| anyhow!("wrong master key or corrupted database"))?,
+    );
     zeroize::Zeroize::zeroize(&mut kek);
     ensure!(
         dek_bytes.len() == DEK_LEN,
@@ -426,6 +428,7 @@ fn secret_exists(conn: &Connection, name_id: &[u8; 32]) -> Result<bool> {
 
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "secret name must not be empty");
+    ensure!(name.len() <= 256, "secret name must be at most 256 bytes");
     ensure!(
         name != "." && name != "..",
         "secret name must not be '.' or '..'"
@@ -558,11 +561,33 @@ fn harden_db_permissions(path: &Path) {
                     let _ = std::fs::set_permissions(&p, perms);
                 }
             }
+            if !suffix.is_empty() {
+                align_owner_with_db(path, Path::new(&p));
+            }
         }
     }
     #[cfg(not(unix))]
     let _ = path;
 }
+
+/// If a root-run admin command created a sidecar/lock, align its owner with
+/// the database file so the non-root container user can still open it.
+#[cfg(unix)]
+pub(crate) fn align_owner_with_db(db_path: &Path, target: &Path) {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let Ok(db_meta) = std::fs::metadata(db_path) else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(target) else {
+        return;
+    };
+    if meta.uid() != db_meta.uid() || meta.gid() != db_meta.gid() {
+        let _ = chown(target, Some(db_meta.uid()), Some(db_meta.gid()));
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn align_owner_with_db(_db_path: &Path, _target: &Path) {}
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     let count: i64 = conn.query_row(
@@ -714,6 +739,7 @@ mod tests {
         for name in ["", ".", "..", "a\nb", "a\tb", "a\rb", "a\0b"] {
             assert!(validate_name(name).is_err(), "{name:?} should be rejected");
         }
+        assert!(validate_name(&"a".repeat(257)).is_err());
         let path = temp_path("invalid-name");
         let mut db = Db::create(&path, "master-pass").unwrap();
         assert!(db.set("..", "x").is_err());

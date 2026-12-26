@@ -3,9 +3,21 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeroize::Zeroizing;
+
+static QUIET_WARNINGS: AtomicBool = AtomicBool::new(false);
+
+/// Suppress human-readable warnings on stderr so `--json` stderr stays clean.
+pub fn set_quiet_warnings(quiet: bool) {
+    QUIET_WARNINGS.store(quiet, Ordering::Relaxed);
+}
+
+pub(crate) fn warnings_quiet() -> bool {
+    QUIET_WARNINGS.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct Config {
@@ -227,7 +239,7 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
     let key = raw.strip_suffix('\n').unwrap_or(&raw);
     let key = key.strip_suffix('\r').unwrap_or(key);
     ensure!(!key.is_empty(), "key file {} is empty", path.display());
-    if key.len() < 16 {
+    if !warnings_quiet() && key.len() < 16 {
         eprintln!(
             "warning: key file {} is short ({} characters); use a text key of at least 32 random bytes (e.g. `openssl rand -hex 32`)",
             path.display(),
@@ -237,10 +249,22 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(key.to_string()))
 }
 
+pub fn warn_short_token(token: &str, source: &str) {
+    if !warnings_quiet() && token.len() < 32 {
+        eprintln!(
+            "warning: bearer token from {source} is short ({} characters); use at least 32 random bytes (e.g. `openssl rand -hex 32`)",
+            token.len()
+        );
+    }
+}
+
 /// Warn when a credential/config file is readable by other local users.
 #[cfg(unix)]
 pub(crate) fn warn_if_others_can_read(path: &Path, label: &str) {
     use std::os::unix::fs::PermissionsExt;
+    if warnings_quiet() {
+        return;
+    }
     if let Ok(metadata) = std::fs::metadata(path) {
         let mode = metadata.permissions().mode();
         if mode & 0o077 != 0 {

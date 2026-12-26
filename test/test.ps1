@@ -68,6 +68,8 @@ $port = Get-Random -Minimum 20000 -Maximum 40000
 $db = Join-Path $work "akc.db"
 $key = Join-Path $work "master.key"
 Set-Content -LiteralPath $key -Value "test-pass-123-456789" -NoNewline
+$newKey = Join-Path $work "new.key"
+Set-Content -LiteralPath $newKey -Value "new-pass-123-456789" -NoNewline
 Set-Content -LiteralPath (Join-Path $cfgDir "config") -Value @(
     "# test config"
     "server_url = http://127.0.0.1:$port"
@@ -119,12 +121,14 @@ try {
     Assert-True "space-separated --set is rejected" ($r.ExitCode -ne 0) $r.Output
 
     $r = Invoke-Akc @("padded", "--set") -Stdin "  padded-value  "
-    $r = Invoke-Akc @("padded")
-    Assert-True "set strips padding" ($r.ExitCode -eq 0 -and $r.Output -eq "padded-value") $r.Output
-    $r = Invoke-Akc @("blank", "--set") -Stdin "   "
-    Assert-True "blank value is rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be empty") $r.Output
+    $r = Invoke-Akc @("padded", "--json")
+    Assert-True "set preserves surrounding whitespace exactly" ($r.ExitCode -eq 0 -and $r.Output -match '"padded": "  padded-value  "') $r.Output
+    $r = Invoke-Akc @("blank", "--set") -Stdin ""
+    Assert-True "empty value is rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be empty") $r.Output
     $r = Invoke-Akc @("blank")
     Assert-True "rejected value was not stored" ($r.ExitCode -ne 0) $r.Output
+    $r = Invoke-Akc @("bad`tname")
+    Assert-True "control characters in names are rejected" ($r.ExitCode -ne 0 -and $r.Output -match "control characters") $r.Output
     $r = Invoke-Akc @("dash", "--set") -Stdin "-leading-dash"
     $r = Invoke-Akc @("dash")
     Assert-True "leading-dash value round-trips via stdin" ($r.ExitCode -eq 0 -and $r.Output -eq "-leading-dash") $r.Output
@@ -204,6 +208,8 @@ try {
 
     $r = Invoke-Akc @("--init-db", "--db", $db, "--key-file", $key)
     Assert-True "init-db refuses an existing database path" ($r.ExitCode -ne 0 -and $r.Output -match "already exists") $r.Output
+    $r = Invoke-Akc @("--rekey", "--db", $db, "--key-file", $key, "--new-key-file", $newKey, "--json")
+    Assert-True "rekey refuses to run against a live server" ($r.ExitCode -ne 0 -and $r.Output -match "locked") $r.Output
     $missingDb = Join-Path $work "missing.db"
     $r = Invoke-Akc @("--serve", "--db", $missingDb, "--key-file", $key, "--token", $token, "--listen", "127.0.0.1:$port")
     Assert-True "serve refuses a missing database and does not create it" ($r.ExitCode -ne 0 -and $r.Output -match "--init-db" -and -not (Test-Path -LiteralPath $missingDb)) $r.Output

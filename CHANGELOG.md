@@ -17,11 +17,16 @@ Hardening pass from the post-6.0.0 review.
   truncated, or unrelated database files now fail closed instead of silently
   becoming a fresh empty vault.
 - **Explicit recovery key for `--export-vault`**: `--vault-key-file` is now
-  required and must differ from the master key.
+  required and must differ from the master key. Export refuses output paths
+  colliding with the DB/sidecars/master key/recovery key and writes atomically
+  through a mode-600 temp file.
+- **Live-rekey guard**: `--serve` holds an advisory `<db>.lock`; `--rekey`
+  refuses to run while the server is running.
 - **Migration log line**: v1→v2 migration reports how many legacy history rows
   were removed.
 - **JSON fallbacks**: unknown routes (`404`) and wrong methods (`405`) return
-  `{"error":"..."}`. Usage errors with `--json` are JSON on stderr (still exit 2).
+  `{"error":"..."}`. Usage errors with `--json` are compact clean JSON on stderr
+  (still exit 2).
 - **Arm64 Docker smoke test** in CI, alongside amd64.
 
 ### Changed
@@ -40,18 +45,28 @@ Hardening pass from the post-6.0.0 review.
   deletes and overwrites still checkpoint to purge replaced ciphertext.
 - **Deletes:** duplicate names in an atomic delete are deduplicated instead of
   failing the operation.
+- **Values are no longer trimmed:** `--set` stores the exact stdin value
+  (including surrounding whitespace); only empty input is rejected. Use
+  `printf '%s'` so a trailing newline is not stored.
 - **Errors/key files:** raw binary key files give an actionable UTF-8/hex hint
-  (`openssl rand -hex 32`); README clarifies 64 hex characters.
-- **CLI:** server-side value normalization is authoritative (removed duplicate
-  client normalization); `--rekey` output no longer hardcodes container ownership;
-  `--help` examples include `--json`; `--set` documents quiet success.
+  (`openssl rand -hex 32`); README clarifies 64 hex characters. TLS certificate
+  trust failures now clearly mention `ca_cert` instead of claiming the server
+  is unreachable.
+- **Names/TTY polish:** secret names reject control characters; `--delete`
+  prompts go to stderr and cancel-JSON works under `--json`; filtered `--list`
+  on a TTY no longer claims the vault is empty; invalid names/empty values/
+  non-TTY delete without `--yes` exit 2.
+- **CLI:** server-side value handling is authoritative; `--rekey` output no
+  longer hardcodes container ownership; `--help` examples include `--json`;
+  `--set` documents quiet success; admin `--json` suppresses permission/short-key
+  warnings; short bearer tokens and `--serve --token` warn.
 - **Container/dependencies:** removed unused `sqlite` CLI from the runtime image
   (raw SQLite backups use host `sqlite3`; `--export-vault` is recommended);
   bumped `reqwest` 0.11 → 0.12.
-- **Docs:** README adds a 60-second local quickstart, updated `/data` vs `/keys`
-  backup/snapshot guidance, total-host-loss restore steps (token/TLS/CA
-  regeneration), and export/rekey/init documentation. Fixed stale test name in
-  `test/README.md`.
+- **Docs:** README adds a 60-second local quickstart with install pointer,
+  concrete positioning, updated `/data` vs `/keys` backup/snapshot guidance,
+  total-host-loss restore steps (token/TLS/CA regeneration), and
+  export/rekey/init documentation. Fixed stale test name in `test/README.md`.
 
 ## [6.0.0] - 2026-12-24
 

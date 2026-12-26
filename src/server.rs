@@ -138,6 +138,7 @@ async fn serve_async(args: ServerArgs) -> Result<()> {
     }
 
     let master = read_key_file(&args.key_file)?;
+    let _db_lock = acquire_db_lock(&args.db)?;
     let db = Db::open(&args.db, &master)
         .with_context(|| format!("cannot open database {}", args.db.display()))?;
     let token_hashes = Arc::new(RwLock::new(
@@ -209,6 +210,12 @@ fn spawn_token_reload(state: AppState, token_file: Option<PathBuf>) {
                     Ok(raw) => {
                         crate::config::warn_if_others_can_read(&path, "token file");
                         let tokens = parse_token_lines(&raw);
+                        for token in &tokens {
+                            crate::config::warn_short_token(
+                                token,
+                                &format!("token file {}", path.display()),
+                            );
+                        }
                         let hashes: Vec<[u8; 32]> =
                             tokens.iter().map(|token| hash_token(token)).collect();
                         let count = hashes.len();
@@ -268,6 +275,7 @@ pub fn import_vault(
 pub fn rekey(db_path: &Path, old_key_file: &Path, new_key_file: &Path) -> Result<()> {
     let old_master = read_key_file(old_key_file)?;
     let new_master = read_key_file(new_key_file)?;
+    let _db_lock = acquire_db_lock(db_path)?;
     let mut db = Db::open(db_path, &old_master)
         .with_context(|| format!("cannot open database {}", db_path.display()))?;
     db.rekey(&new_master)?;
@@ -297,6 +305,34 @@ pub fn export_vault(
         recovery_key.as_str() != master.as_str(),
         "recovery key must differ from the database master key"
     );
+    if let Some(parent) = export_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut sidecars = Vec::with_capacity(2);
+    for suffix in ["-wal", "-shm"] {
+        let mut p = db_path.as_os_str().to_os_string();
+        p.push(suffix);
+        sidecars.push(PathBuf::from(p));
+    }
+    let out_norm = normalize_path(export_path)?;
+    let protected = [
+        ("database", db_path),
+        ("database WAL", &sidecars[0]),
+        ("database SHM", &sidecars[1]),
+        ("master key", key_file),
+        ("recovery key", recovery_key_file),
+    ];
+    for (label, path) in protected {
+        ensure!(
+            out_norm != normalize_path(path)?,
+            "refusing to write export over the {label} ({}); choose a different output path",
+            path.display()
+        );
+    }
+
     let db = Db::open(db_path, &master)
         .with_context(|| format!("cannot open database {}", db_path.display()))?;
     let entries = db.export_entries()?;
@@ -307,28 +343,95 @@ pub fn export_vault(
     let payload = serde_json::to_vec(&json!({ "version": 1, "secrets": secrets }))?;
     let encrypted =
         crypto::encrypt_payload_with_params(&payload, &recovery_key, KdfParams::DEFAULT)?;
-    if let Some(parent) = export_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+
+    let file_name = export_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("export path has no file name")?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path =
+        export_path.with_file_name(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp_path)
+            .with_context(|| format!("cannot write export {}", export_path.display()))?;
+        use std::io::Write;
+        file.write_all(&encrypted)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tmp_path)?.permissions();
+            perms.set_mode(0o600);
+            std::fs::set_permissions(&tmp_path, perms)?;
+        }
+        #[cfg(windows)]
+        if export_path.exists() {
+            std::fs::remove_file(export_path)?;
+        }
+        std::fs::rename(&tmp_path, export_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(export_path)
-        .with_context(|| format!("cannot write export {}", export_path.display()))?;
-    use std::io::Write;
-    file.write_all(&encrypted)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(export_path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(export_path, perms)?;
-    }
+    write_result?;
     Ok(entries.len())
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = absolute.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = absolute.file_name().context("path has no file name")?;
+    let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Ok(canonical_parent.join(file_name))
+}
+
+fn lock_path(db_path: &Path) -> PathBuf {
+    let mut p = db_path.as_os_str().to_os_string();
+    p.push(".lock");
+    PathBuf::from(p)
+}
+
+/// Hold an exclusive advisory lock for the lifetime of `--serve`; `--rekey`
+/// tries the same lock so it cannot run against a live server.
+fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File> {
+    let path = lock_path(db_path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open database lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "database {} is locked by another running server or admin command; stop --serve before --rekey",
+            db_path.display()
+        ),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("cannot lock database {}", db_path.display()))
+        }
+    }
 }
 
 fn hash_token(token: &str) -> [u8; 32] {
@@ -461,18 +564,17 @@ async fn set_secret(
 ) -> Result<StatusCode, ApiError> {
     crate::db::validate_name(&name)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
-    let value = body.value.trim();
-    if value.is_empty() {
+    if body.value.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "value must not be empty: surrounding whitespace is removed, so a blank value is not allowed",
+            "value must not be empty",
         ));
     }
     let mut db = state
         .db
         .lock()
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "database lock failed"))?;
-    db.set(&name, value).map_err(ApiError::internal)?;
+    db.set(&name, &body.value).map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

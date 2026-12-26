@@ -58,6 +58,11 @@ both amd64 and arm64.
   ciphertext is not retained in the database or WAL.
 - `db::tests::duplicate_delete_names_are_deduplicated` — duplicate names in an
   atomic delete succeed.
+- `db::tests::invalid_names_are_rejected` — dot names and control characters
+  are rejected.
+- Integration scripts also cover export path-collision refusal, live-rekey
+  lock refusal, exact value preservation, TLS error guidance, clean JSON usage
+  errors, and admin `--json` warning suppression.
 - `db::tests::rekey_rewraps_without_losing_secrets` — key rotation preserves data.
 - `config::tests::plain_http_is_only_allowed_on_loopback` and
   `server::tests::non_loopback_plaintext_is_rejected` — TLS is fail-closed.

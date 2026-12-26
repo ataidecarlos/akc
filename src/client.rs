@@ -1,7 +1,6 @@
 //! HTTP client used by the akc CLI.
 
 use std::collections::HashSet;
-use std::io::IsTerminal;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -54,11 +53,32 @@ fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
     current.to_string()
 }
 
+fn is_tls_cert_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(err) = current {
+        let message = err.to_string().to_lowercase();
+        if message.contains("certificate")
+            || message.contains("unknownissuer")
+            || message.contains("tls")
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
 fn send(request: reqwest::blocking::RequestBuilder, endpoint: &Endpoint) -> Result<Response> {
     match request.send() {
         Ok(response) => Ok(response),
         Err(err) => {
             let cause = root_cause(&err);
+            if is_tls_cert_error(&err) {
+                bail!(
+                    "TLS certificate verification failed for {}: {cause} (check `ca_cert` and the server certificate; the server may still be running)",
+                    endpoint.server_url
+                )
+            }
             bail!(
                 "cannot reach akc server at {}: {cause} (check `server_url` and that the service is running)",
                 endpoint.server_url
@@ -84,7 +104,6 @@ fn check(response: Response) -> Result<Response> {
         .unwrap_or_else(|| format!("server returned {}", status));
     match status {
         StatusCode::UNAUTHORIZED => bail!("unauthorized: check `token` in the akc config"),
-        StatusCode::NOT_FOUND => bail!("{message}"),
         _ => bail!("{message}"),
     }
 }
@@ -147,8 +166,6 @@ pub fn list(endpoint: &Endpoint, filter: &[String], json: bool) -> Result<()> {
 
     if json {
         println!("{}", serde_json::to_string_pretty(&names)?);
-    } else if names.is_empty() && std::io::stdout().is_terminal() {
-        println!("no secrets stored");
     } else {
         for name in names {
             println!("{name}");

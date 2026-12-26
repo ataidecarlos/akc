@@ -3,7 +3,7 @@
 [![CI](https://github.com/ataidecarlos/akc/actions/workflows/ci.yml/badge.svg)](https://github.com/ataidecarlos/akc/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A minimal secret store for AI agents and humans.** `akc` is short for **agent keychain**: one tiny CLI, one self-hosted service, zero ceremony once configured.
+**A minimal secret store for AI agents.** `akc` is short for **agent keychain**: one tiny CLI plus one self-hosted service you control. Setup takes a few minutes once (container, TLS, token, backup plan); after that agents just call the CLI.
 
 Secrets live in an encrypted SQLite database on a machine you own and are served over HTTPS. Clients hold no vault files or master keys—only a server URL and bearer token. The core agent loop is four verbs:
 
@@ -20,17 +20,20 @@ $ akc OLD_KEY --delete --yes
 Secrets live in akc; the config file supplies server_url, token, and optional ca_cert.
 Consume without retaining: `akc NAME | <consumer>` or redirect to a file/pipe; never echo
 into chat, logs, or commits. Use `akc NAME --json` only when output is not retained.
-Store only through stdin: `printf '%s' "$VALUE" | akc NAME --set`.
-List names: `akc --list --json`; delete: `akc NAME --delete --yes`.
-Runtime errors exit 1; usage errors exit 2. With --json, errors on stderr are {"error":"..."}
-and usage errors are JSON too. JSON shapes: get {"NAME":"value"}, list ["NAME"],
-status {status,version,client_version,secrets,database}, set/delete {"status":"ok",...}.
-Key order is not significant. Stop on any non-zero exit.
+Write only through closed stdin (must reach EOF): `printf '%s' "$VALUE" | akc NAME --set`.
+Values are stored exactly (whitespace preserved; empty stdin rejected).
+List names: `akc --list --json`; delete: `akc NAME --delete --yes` (missing name fails).
+For names starting with `-`, put flags before `--`: `akc --set --json -- -weird`.
+Runtime errors exit 1; usage/invocation errors exit 2. With --json, errors on stderr are
+{"error":"..."} (compact; success JSON is pretty-printed). TLS trust failures name `ca_cert`;
+15s is the HTTP timeout—stdin reads wait indefinitely until EOF. JSON shapes: get
+{"NAME":"value"}, list ["NAME"], status {status,version,client_version,secrets,database},
+set/delete {"status":"ok",...}. Key order is not significant. Stop on any non-zero exit.
 ```
 
 ## Try it locally in 60 seconds
 
-Loopback HTTP is allowed for local testing with a warning; real deployments require TLS.
+Get the binary from the [releases page](https://github.com/ataidecarlos/akc/releases) onto `PATH` (or run `cargo build --release --locked`; see Installation). Loopback HTTP is allowed for local testing with a warning; real deployments require TLS.
 
 ```bash
 mkdir -p /tmp/akc-try && cd /tmp/akc-try
@@ -40,6 +43,7 @@ chmod 600 master.key token
 akc --init-db --db akc.db --key-file master.key          # creates a new vault once
 akc --serve --db akc.db --key-file master.key --token-file token \
   --listen 127.0.0.1:8787 >server.log 2>&1 &
+echo $! > server.pid
 
 printf 'server_url = http://127.0.0.1:8787\ntoken = %s\n' "$(cat token)" > config
 chmod 600 config
@@ -47,7 +51,7 @@ export AKC_CONFIG_DIR=$PWD
 akc --status                                              # retry once if still starting
 printf '%s' 'hello' | akc GREETING --set
 akc GREETING                                              # prints: hello
-kill %1
+kill "$(cat server.pid)"
 ```
 
 `--serve` never creates a missing, zero-byte, or mistyped database. Create one explicitly with `--init-db` (or `--import-vault`) so a mis-mounted volume or bad backup path fails closed instead of starting an empty vault.
@@ -135,14 +139,14 @@ On Unix, akc warns when the config, key file, token file, or TLS private key is 
 | Command | What it does |
 |---|---|
 | `akc NAME...` | Print the value of each name, one per line. All names resolve before anything is printed. |
-| `printf '%s' "$VALUE" \| akc NAME --set` | Store or overwrite `NAME` from stdin (hidden prompt on a terminal; otherwise reads to EOF—stdin must be closed). Surrounding whitespace is trimmed; blank values are rejected. Silent on success in text mode; use `--json` for confirmation. |
+| `printf '%s' "$VALUE" \| akc NAME --set` | Store or overwrite `NAME` from stdin (hidden prompt on a terminal; otherwise reads to EOF—stdin must be closed). The value is stored exactly as received; empty input is rejected. Use `printf '%s'` so `echo`/newline does not become part of the secret. Silent on success in text mode; use `--json` for confirmation. |
 | `akc --list [NAME...]` | List secret names, or only the named secrets that exist. Missing filter names are omitted silently. |
 | `akc NAME... --delete` | Remove one or more secrets atomically. Requires `--yes` when stdin is not a terminal; on a terminal it prompts `[y/N]` and a declined prompt exits 0. Aliases: `--drop`, `--remove`, `--rm`. |
 | `akc --status` | Show server URL, server version, client version, secret count, and database health. A version mismatch warns in text mode. |
-| `akc --json` | JSON output for all client verbs. Get → `{"NAME":"value"}`; list → `["NAME"]`; status → `{status,version,client_version,secrets,database}`; set → `{"status":"ok","name":"NAME"}`; delete → `{"status":"ok","names":[...]}`. Runtime errors exit 1 with `{"error":"..."}` on stderr; usage errors exit 2 (JSON on stderr when `--json` is present). |
+| `akc --json` | JSON output for all client verbs. Get → `{"NAME":"value"}`; list → `["NAME"]`; status → `{status,version,client_version,secrets,database}`; set → `{"status":"ok","name":"NAME"}`; delete → `{"status":"ok","names":[...]}`. Success JSON is pretty-printed; runtime errors exit 1 with compact `{"error":"..."}` on stderr; usage/invocation errors exit 2 (compact JSON on stderr when `--json` is present). |
 | `akc --update` | Check for and install a newer client binary from GitHub Releases. |
 
-Values are trimmed before storage; an empty value is rejected. Secret names must be non-empty, not `.` or `..`, and contain no NUL bytes; spaces, `/`, and Unicode are supported. Client HTTP timeout is 15 seconds. Concurrent writes are **last-writer-wins** and do not report conflicts.
+Values are stored exactly as received (no trimming); empty input is rejected. Secret names must be non-empty, not `.` or `..`, and contain no control characters (space, `/`, and Unicode are supported). For names starting with `-`, put flags before `--` (e.g. `akc --json -- -weird` or `akc --set --json -- -weird`). Client HTTP timeout is 15 seconds; `--set` reading stdin waits for EOF with no timeout. Concurrent writes are **last-writer-wins** and do not report conflicts. On Unix, warnings are suppressed under `--json` (including admin commands) so stderr stays valid JSON.
 
 ### Admin commands
 
@@ -155,7 +159,8 @@ akc --import-vault old.akc --db /path/akc.db \
   --key-file /path/new-master.key [--vault-key-file /path/old.key] [--json]
 
 # Export every secret to a portable encrypted vault. --vault-key-file is REQUIRED
-# and must differ from the database master key. Snapshot-consistent against a live server.
+# and must differ from the database master key. Snapshot-consistent against a live server;
+# refuses output paths colliding with the DB/sidecars/keys and writes via atomic temp file.
 akc --export-vault /path/backup.akc --db /path/akc.db \
   --key-file /path/master.key --vault-key-file /path/recovery.key [--json]
 
@@ -199,9 +204,9 @@ rsync -a /backups/ /offsite/akc/
   - **No master key, only an export:** `akc --import-vault backup.akc --db /data/akc.db --key-file /keys/master.key --vault-key-file recovery.key` creates a fresh database from the export; then start the server.
 - **Logs:** `docker logs akc` shows startup/errors and schema migration notices; secrets and tokens are never logged.
 - **Healthcheck:** `GET /v1/healthz` queries the schema tables (`meta`, `secrets`) and returns 503 if the database is unavailable. Docker health uses `--no-check-certificate` over localhost and is **DB liveness only**; monitor certificate expiry separately (`openssl x509 -enddate -noout -in /data/tls/cert.pem`).
-- **Upgrade:** back up first. Rebuild or pull the new image, stop the old container, and start it against the same `/data` and `/keys`. Schema version is checked at startup; newer versions are refused and partial metadata fails closed. v1 databases migrate to v2 only after the master key is verified, and the migration prints how many legacy history rows it removed.
+- **Upgrade:** back up first. Rebuild or pull the new image, stop the old container, and start it against the same `/data` and `/keys`. Schema version is checked at startup; newer versions are refused and partial metadata fails closed. v1 databases migrate to v2 only after the master key is verified, and the migration prints how many legacy history rows it removed. `--serve` holds an advisory lock on `<db>.lock`; `--rekey` takes the same lock and refuses to run while the server is up.
   - Upgrading from 6.0.0 to 6.0.1: move `/data/token` to `/keys/token`, `/data/tls/key.pem` to `/keys/tls/key.pem`, and `/data/tls/ca.key` to `/keys/tls/ca.key` before starting the new container (the default paths changed so `/data` snapshots no longer contain credentials). Existing databases need no re-init.
-- **Tokens:** the token file accepts one bearer token per line; blank lines and `#` comments are ignored. Send `SIGHUP` (`docker kill -s HUP akc`) after editing to reload hashes without restarting connections; removed tokens immediately fail `unauthorized`. An empty or comment-only token file reloaded with `SIGHUP` revokes **all** clients; a missing/unreadable token file keeps the previous tokens and logs a warning. File-permission warnings are emitted on startup and every reload. Give each device its own token. A token grants full vault access: list, read, overwrite, and delete every secret—there is no per-agent isolation or scoping.
+- **Tokens:** the token file accepts one bearer token per line; blank lines and `#` comments are ignored. Send `SIGHUP` (`docker kill -s HUP akc`) after editing to reload hashes without restarting connections; removed tokens immediately fail `unauthorized`. An empty or comment-only token file reloaded with `SIGHUP` revokes **all** clients; a missing/unreadable token file keeps the previous tokens and logs a warning. File-permission and short-token (<32 chars) warnings are emitted on startup and every reload; `--serve --token` also warns that argv is visible in `ps`. Give each device its own token. A token grants full vault access: list, read, overwrite, and delete every secret—there is no per-agent isolation or scoping.
 - **Certificates:** replace `/data/tls/cert.pem` and `/keys/tls/key.pem` before expiry and restart; update clients if the CA (`/data/tls/ca.pem`) changes.
 - **Availability:** the service is a single source of truth. If the server host is down, every `akc` call fails with a clear unreachable error (closed port is immediate; a blackholed host takes the 15 s timeout).
 

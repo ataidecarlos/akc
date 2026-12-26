@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
 use serde_json::json;
 
@@ -190,13 +190,16 @@ struct Cli {
 }
 
 fn main() {
-    let wants_json = std::env::args().any(|arg| arg == "--json");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             let code = err.exit_code();
+            let wants_json = std::env::args().any(|arg| arg == "--json");
             if code != 0 && wants_json {
-                eprintln!("{}", json!({ "error": err.to_string().trim() }));
+                let text = err.to_string();
+                let first = text.lines().next().unwrap_or("").trim();
+                let message = first.strip_prefix("error: ").unwrap_or(first);
+                eprintln!("{}", json!({ "error": message }));
             } else {
                 let _ = err.print();
             }
@@ -204,6 +207,7 @@ fn main() {
         }
     };
     let json = cli.json;
+    config::set_quiet_warnings(json);
     if let Err(err) = run(cli) {
         print_error(&err, json);
         let code = if err.downcast_ref::<UsageError>().is_some() {
@@ -399,8 +403,11 @@ fn run(cli: Cli) -> Result<()> {
                 "--set takes exactly one NAME (use `printf '%s' \"$VALUE\" | akc NAME --set`)",
             );
         };
-        db::validate_name(name)?;
+        db::validate_name(name).map_err(|err| anyhow::Error::new(UsageError(err.to_string())))?;
         let raw = read_value()?;
+        if raw.is_empty() {
+            return usage("value must not be empty");
+        }
         return client::set(&endpoint, name, &raw, cli.json);
     }
     if cli.delete {
@@ -408,11 +415,22 @@ fn run(cli: Cli) -> Result<()> {
             return usage("no secret name given");
         }
         if !cli.yes && !confirm_delete(&cli.names)? {
-            println!("cancelled; nothing was deleted");
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "cancelled",
+                        "names": cli.names
+                    }))?
+                );
+            } else {
+                println!("cancelled; nothing was deleted");
+            }
             return Ok(());
         }
         for name in &cli.names {
-            db::validate_name(name)?;
+            db::validate_name(name)
+                .map_err(|err| anyhow::Error::new(UsageError(err.to_string())))?;
         }
         return client::delete_many(&endpoint, &cli.names, cli.json);
     }
@@ -421,7 +439,7 @@ fn run(cli: Cli) -> Result<()> {
         return usage("no secret name given (run `akc --help` for examples)");
     }
     for name in &cli.names {
-        db::validate_name(name)?;
+        db::validate_name(name).map_err(|err| anyhow::Error::new(UsageError(err.to_string())))?;
     }
     client::get(&endpoint, &cli.names, cli.json)
 }
@@ -434,6 +452,9 @@ fn resolve_server_tokens(cli: &Cli) -> Result<(Vec<String>, Option<PathBuf>)> {
             .with_context(|| format!("cannot read token file {}", path.display()))?;
         let tokens = server::parse_token_lines(&raw);
         ensure!(!tokens.is_empty(), "token file {} is empty", path.display());
+        for token in &tokens {
+            config::warn_short_token(token, &format!("token file {}", path.display()));
+        }
         return Ok((tokens, Some(path.to_path_buf())));
     }
     let token = cli
@@ -441,6 +462,10 @@ fn resolve_server_tokens(cli: &Cli) -> Result<(Vec<String>, Option<PathBuf>)> {
         .as_deref()
         .context("--serve requires --token-file PATH, --token TOKEN, or AKC_TOKEN")?;
     ensure!(!token.is_empty(), "token must not be empty");
+    if !config::warnings_quiet() {
+        eprintln!("warning: --token is visible in process arguments; prefer --token-file");
+    }
+    config::warn_short_token(token, "--token");
     Ok((vec![token.to_string()], None))
 }
 
@@ -458,10 +483,10 @@ fn read_value() -> Result<String> {
 /// Returns Ok(true) to proceed with deletion, Ok(false) to cancel cleanly.
 fn confirm_delete(names: &[String]) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
-        bail!("non-interactive --delete requires --yes");
+        return usage("non-interactive --delete requires --yes (e.g. akc NAME --delete --yes)");
     }
-    print!("Delete {}? [y/N] ", names.join(", "));
-    std::io::stdout().flush()?;
+    eprint!("Delete {}? [y/N] ", names.join(", "));
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(answer.trim().eq_ignore_ascii_case("y"))

@@ -126,6 +126,29 @@ assert_true "rekey refuses a missing database and does not create it" \
 run_akc --export-vault "$MISSING_DIR/no-recovery.akc" --db "$DB" --key-file "$KEY" --json
 assert_true "export requires an explicit recovery key" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"--vault-key-file"* && ! -e "$MISSING_DIR/no-recovery.akc" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --rekey --db "$DB" --key-file "$KEY" --new-key-file "$WORK/new.key" --json
+assert_true "rekey refuses to run against a live server" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"locked"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --export-vault "$DB" --db "$DB" --key-file "$KEY" --vault-key-file "$WORK/recovery.key" --json
+assert_true "export refuses to overwrite the database" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"refusing to write export"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --export-vault "$KEY" --db "$DB" --key-file "$KEY" --vault-key-file "$WORK/recovery.key" --json
+assert_true "export refuses to overwrite the master key" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"refusing to write export"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --export-vault "$WORK/recovery.key" --db "$DB" --key-file "$KEY" --vault-key-file "$WORK/recovery.key" --json
+assert_true "export refuses to overwrite the recovery key" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"refusing to write export"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --status --json
+assert_true "refused exports left the live vault intact" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+printf 'perm-key-1234567890123456\n' > "$MISSING_DIR/perm.key"
+chmod 644 "$MISSING_DIR/perm.key"
+run_akc --init-db --db "$MISSING_DIR/perm.db" --key-file "$MISSING_DIR/perm.key" --json
+assert_true "admin --json suppresses permission warnings" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* && "$AKC_OUTPUT" != *"warning:"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --bogus --json
+assert_true "JSON usage errors are clean single-message JSON" \
+    "$([[ $EXIT_CODE -eq 2 && "$AKC_OUTPUT" == *'"error":"unexpected argument'* && "$AKC_OUTPUT" != *"Usage:"* && "$AKC_OUTPUT" != *"error: error:"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- status / json shapes ---
 run_akc --status
@@ -183,16 +206,19 @@ assert_true "space-separated --set is rejected" "$([[ $EXIT_CODE -ne 0 ]] && ech
 run_stdout_stderr ORDER_NAME --json
 assert_true "rejected set did not create secrets" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT $AKC_STDERR"
 
-# --- value normalization / stdin ---
+# --- exact value handling / stdin ---
 run_akc_set padded "  padded-value  "
 run_akc padded
-assert_true "set strips surrounding whitespace" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "padded-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc_set blank "   "
-assert_true "blank value is rejected with an explanation" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"whitespace is removed"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+assert_true "set preserves surrounding whitespace exactly" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "  padded-value  " ]] && echo 0 || echo 1)" "[$AKC_OUTPUT]"
+run_akc_set blank ""
+assert_true "empty value is rejected with an explanation" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"must not be empty"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc blank
-assert_true "blank value was not stored" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+assert_true "empty value was not stored" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc $'bad\nname'
+assert_true "control characters in names are rejected" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"control characters"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc_set dash "-leading-dash"
 run_akc dash
 assert_true "leading-dash value round-trips via stdin" \
@@ -313,9 +339,10 @@ if command -v openssl >/dev/null 2>&1; then
     TLS_PORT=$((PORT + 1000))
     "$AKC" --serve --db "$TLS_DIR/akc.db" --key-file "$TLS_DIR/master.key" --token "tls-token-0123456789abcdef" --listen "127.0.0.1:$TLS_PORT" --tls-cert "$TLS_DIR/tls/cert.pem" --tls-key "$TLS_DIR/tls/key.pem" >"$TLS_DIR/server.log" 2>&1 &
     TLS_PID=$!
-    mkdir -p "$TLS_DIR/cfg"
+    mkdir -p "$TLS_DIR/cfg" "$TLS_DIR/cfg-noca"
     printf 'server_url = https://127.0.0.1:%s\ntoken = tls-token-0123456789abcdef\nca_cert = %s\n' "$TLS_PORT" "$TLS_DIR/tls/ca.pem" > "$TLS_DIR/cfg/config"
-    chmod 600 "$TLS_DIR/cfg/config"
+    printf 'server_url = https://127.0.0.1:%s\ntoken = tls-token-0123456789abcdef\n' "$TLS_PORT" > "$TLS_DIR/cfg-noca/config"
+    chmod 600 "$TLS_DIR/cfg/config" "$TLS_DIR/cfg-noca/config"
     TLS_READY=0
     for _ in $(seq 1 20); do
         AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --status >/dev/null 2>&1 && TLS_READY=1 && break
@@ -328,6 +355,10 @@ if command -v openssl >/dev/null 2>&1; then
         assert_true "TLS set/get round-trips" "$([[ "$TLS_GET" == "tls-value" ]] && echo 0 || echo 1)" "$TLS_GET"
         bad_ca=$(AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --ca-cert "$TLS_DIR/tls/ca.key" --status 2>&1)
         assert_true "a bad CA certificate is rejected" "$([[ -n "$bad_ca" ]] && echo 0 || echo 1)" "$bad_ca"
+        no_ca=$(AKC_CONFIG_DIR="$TLS_DIR/cfg-noca" "$AKC" --status --json 2>&1)
+        no_ca_code=$?
+        assert_true "TLS trust failures name ca_cert instead of claiming the server is down" \
+            "$([[ $no_ca_code -ne 0 && "$no_ca" == *"TLS certificate"* && "$no_ca" == *"ca_cert"* && "$no_ca" != *"cannot reach akc server"* ]] && echo 0 || echo 1)" "$no_ca"
     fi
     kill "$TLS_PID" 2>/dev/null || true
     wait "$TLS_PID" 2>/dev/null || true

@@ -70,7 +70,7 @@ impl Db {
 
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("cannot open database {}", path.display()))?;
-        configure(&conn, path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
 
         let has_meta = table_exists(&conn, "meta")?;
         let has_secrets = table_exists(&conn, "secrets")?;
@@ -95,8 +95,10 @@ impl Db {
             "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
         );
 
-        // Verify the master key before any migration writes to the database.
+        // Verify the master key before changing journal mode, permissions, or
+        // running any migration.
         let (dek, name_key) = load_key(&conn, master_key)?;
+        configure(&conn, path)?;
         if version == 1 {
             let history_rows = if has_history {
                 conn.query_row("SELECT COUNT(*) FROM secret_history", [], |row| {
@@ -429,8 +431,8 @@ pub fn validate_name(name: &str) -> Result<()> {
         "secret name must not be '.' or '..'"
     );
     ensure!(
-        !name.contains('\0'),
-        "secret name must not contain NUL bytes"
+        !name.chars().any(char::is_control),
+        "secret name must not contain control characters"
     );
     Ok(())
 }
@@ -709,7 +711,7 @@ mod tests {
 
     #[test]
     fn invalid_names_are_rejected() {
-        for name in ["", ".", ".."] {
+        for name in ["", ".", "..", "a\nb", "a\tb", "a\rb", "a\0b"] {
             assert!(validate_name(name).is_err(), "{name:?} should be rejected");
         }
         let path = temp_path("invalid-name");

@@ -9,7 +9,7 @@ akc uses a two-tier testing approach:
    config/URL validation, server listen policy, and upgrade checksum verification.
 2. **Integration tests** (`test/test.ps1` or `test/test.sh`) — start a real
    `akc --serve` process with a temporary SQLite database and exercise the CLI
-   end to end: status, get/set/delete/list, stdin values, `--set=VALUE`,
+   end to end: status, get/set/delete/list, stdin values,
    `--json` reads/writes/errors, filters, aliases, failed operations leaving
    state untouched, auth failures, unreachable server errors, encrypted-at-rest
    checks, API error contract (Unix), TLS with a private CA (Unix), and
@@ -54,6 +54,6 @@ suites on Linux/macOS/Windows, and a Docker build + container smoke test.
 - `tests::flag_first_set_does_not_silently_store_wrong_name` — `--set` must not
   shift name and value.
 - Integration scripts cover missing-name rollback, blank-value rejection,
-  `--set=VALUE` leading dashes, secret named `delete`, dot-name rejection,
-  JSON errors/outputs, auth failures, API error contract, TLS, and concurrent
+  stdin leading-dash values, secret named `delete`, dot-name rejection,
+  JSON errors/outputs, non-TTY delete requiring --yes, auth failures, API error contract, TLS, and concurrent
   writes.

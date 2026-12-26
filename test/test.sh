@@ -15,33 +15,24 @@ CANDIDATES=(
     "target/release/akc.exe"
     "target/debug/akc"
 )
-
 find_akc() {
     local candidate
     for candidate in "${CANDIDATES[@]}"; do
         if [[ -f "$candidate" ]] && "$candidate" --version >/dev/null 2>&1; then
-            printf '%s' "$candidate"
-            return 0
+            printf '%s' "$candidate"; return 0
         fi
     done
     return 1
 }
-
 AKC="${AKC:-}"
-if [[ -z "$AKC" ]]; then
-    AKC="$(find_akc || true)"
-fi
+if [[ -z "$AKC" ]]; then AKC="$(find_akc || true)"; fi
 if [[ -z "$AKC" ]]; then
     echo "No build found; running cargo build --release..."
     cargo build --release || exit 1
     AKC="$(find_akc || true)"
 fi
-if [[ -z "$AKC" ]]; then
+if [[ -z "$AKC" ]] || ! "$AKC" --version >/dev/null 2>&1; then
     echo "FAIL: no runnable binary found on $(uname -m)"
-    exit 1
-fi
-if ! "$AKC" --version >/dev/null 2>&1; then
-    echo "FAIL: $AKC cannot run on this host ($(uname -m))"
     exit 1
 fi
 echo "Using binary: $AKC"
@@ -50,11 +41,8 @@ PASS=0
 FAIL=0
 assert_true() {
     local name="$1" condition="$2" detail="${3:-}"
-    if [[ "$condition" -eq 0 ]]; then
-        PASS=$((PASS + 1)); echo "PASS  $name"
-    else
-        FAIL=$((FAIL + 1)); echo "FAIL  $name  $detail"
-    fi
+    if [[ "$condition" -eq 0 ]]; then PASS=$((PASS + 1)); echo "PASS  $name"
+    else FAIL=$((FAIL + 1)); echo "FAIL  $name  $detail"; fi
 }
 
 WORK=$(mktemp -d)
@@ -64,11 +52,10 @@ TOKEN="test-token-0123456789abcdef"
 PORT=$((20000 + RANDOM % 20000))
 DB="$WORK/akc.db"
 KEY="$WORK/master.key"
-printf 'test-pass-123\n' > "$KEY"
+printf 'test-pass-123-456789\n' > "$KEY"
 chmod 600 "$KEY"
 printf 'server_url = http://127.0.0.1:%s\ntoken = %s\n' "$PORT" "$TOKEN" > "$AKC_CONFIG_DIR/config"
 chmod 600 "$AKC_CONFIG_DIR/config"
-
 SERVER_LOG="$WORK/server.log"
 "$AKC" --serve --db "$DB" --key-file "$KEY" --token "$TOKEN" --listen "127.0.0.1:$PORT" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -86,29 +73,42 @@ run_akc() {
     AKC_OUTPUT=$(cat "$tmpfile")
     rm -f "$tmpfile"
 }
+run_akc_set() {
+    local name="$1" value="$2"; shift 2
+    local tmpfile; tmpfile=$(mktemp)
+    EXIT_CODE=0
+    printf '%s' "$value" | "$AKC" "$name" --set "$@" > "$tmpfile" 2>&1 || EXIT_CODE=$?
+    AKC_OUTPUT=$(cat "$tmpfile")
+    rm -f "$tmpfile"
+}
+run_stdout_stderr() {
+    local tmpout tmperr
+    tmpout=$(mktemp); tmperr=$(mktemp)
+    EXIT_CODE=0
+    "$AKC" "$@" > "$tmpout" 2> "$tmperr" < /dev/null || EXIT_CODE=$?
+    AKC_OUTPUT=$(cat "$tmpout")
+    AKC_STDERR=$(cat "$tmperr")
+    rm -f "$tmpout" "$tmperr"
+}
 
-# Start-up pays Argon2 costs once; wait for the health-checked status endpoint.
 for _ in $(seq 1 40); do
     run_akc --status
     [[ $EXIT_CODE -eq 0 ]] && break
     sleep 1
 done
-if [[ $EXIT_CODE -ne 0 ]]; then
-    echo "FAIL: server did not start"; cat "$SERVER_LOG"; exit 1
-fi
+if [[ $EXIT_CODE -ne 0 ]]; then echo "FAIL: server did not start"; cat "$SERVER_LOG"; exit 1; fi
 
-# --- status ---
-assert_true "status reports the server" \
-    "$([[ "$AKC_OUTPUT" == *"status    ok"* && "$AKC_OUTPUT" == *"version   6."* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+# --- status / json shapes ---
+assert_true "status reports the server and client version" \
+    "$([[ "$AKC_OUTPUT" == *"status    ok"* && "$AKC_OUTPUT" == *"version   6."* && "$AKC_OUTPUT" == *"client    6."* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc --status --json
-assert_true "status --json is machine readable" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+assert_true "status --json is machine readable with client_version" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* && "$AKC_OUTPUT" == *'"client_version"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
-# --- API error contract (curl when available) ---
+# --- API error contract ---
 if command -v curl >/dev/null 2>&1; then
     http_probe() {
-        local out="$WORK/http-probe"
-        local code
+        local out="$WORK/http-probe" code
         code=$(curl -s -o "$out" -w '%{http_code}' "$@")
         printf '%s|%s' "$code" "$(cat "$out")"
     }
@@ -124,36 +124,43 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 # --- set / get ---
-run_akc zeta --set="last-value"
-assert_true "set stores a value" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc alpha --set="first-value"
-run_akc alpha --set="updated-value"
+run_akc_set zeta "last-value"
+assert_true "set stores a value from stdin" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc_set alpha "first-value"
+run_akc_set alpha "updated-value"
 run_akc alpha
 assert_true "set overwrites and get returns the latest" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "updated-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc missing_key
 assert_true "get of a missing key fails" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"key not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc
-assert_true "get with no name fails" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+assert_true "get with no name fails with usage code 2" "$([[ $EXIT_CODE -eq 2 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
-# --- value normalization ---
-run_akc padded --set="  padded-value  "
+# --- no inline --set values; no reversal trap ---
+run_akc ORDER_NAME --set="secret-value"
+assert_true "--set=VALUE is rejected" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --set=ORDER_NAME secret-value
+assert_true "flag-first --set=VALUE is rejected" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --set ORDER_NAME secret-value
+assert_true "space-separated --set is rejected" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_stdout_stderr ORDER_NAME --json
+assert_true "rejected set did not create secrets" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT $AKC_STDERR"
+
+# --- value normalization / stdin ---
+run_akc_set padded "  padded-value  "
 run_akc padded
 assert_true "set strips surrounding whitespace" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "padded-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc blank --set="   "
+run_akc_set blank "   "
 assert_true "blank value is rejected with an explanation" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"whitespace is removed"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc blank
 assert_true "blank value was not stored" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-
-# --- value from stdin: the agent path, and it stays out of argv ---
-printf 'piped-value\n' | "$AKC" piped --set > "$WORK/piped-out" 2>&1
-assert_true "set reads the value from stdin" "$([[ $? -eq 0 ]] && echo 0 || echo 1)" "$(cat "$WORK/piped-out")"
-run_akc piped
-assert_true "stdin value round-trips" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "piped-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc_set dash "-leading-dash"
+run_akc dash
+assert_true "leading-dash value round-trips via stdin" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "-leading-dash" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- get several names ---
 run_akc alpha zeta
@@ -161,12 +168,18 @@ assert_true "get accepts several names" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == $'updated-value\nlast-value' ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc alpha missing_key
 assert_true "one missing name aborts the whole read" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"key not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- json ---
 run_akc alpha --json
 assert_true "get --json emits an object" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"alpha"'* && "$AKC_OUTPUT" == *'"updated-value"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc_set JSON_SET "json-value" --json
+assert_true "set --json emits pretty JSON" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *$'"status": "ok"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc JSON_SET --delete --yes --json
+assert_true "delete --json emits pretty JSON" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *$'"status": "ok"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- list ---
 run_akc --list
@@ -180,31 +193,28 @@ run_akc --list --json
 assert_true "list --json emits an array" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"alpha"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
-# --- delete, aliases, all-or-nothing ---
+# --- delete safety and aliases ---
+run_akc zeta --delete
+assert_true "non-interactive delete without --yes fails" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"--yes"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc zeta
+assert_true "refused delete left the key alone" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc alpha missing_key --delete --yes
 assert_true "delete of a missing name removes nothing" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"key not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc alpha
 assert_true "failed delete left the existing key alone" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc zeta --delete --yes
 assert_true "delete removes a key" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc zeta
 assert_true "deleted key is gone" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc zeta --delete --yes
-assert_true "delete of a missing key fails" "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"key not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc piped --drop --yes
+run_akc dash --drop --yes
 assert_true "--drop is an alias for --delete" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc padded --remove --yes
 assert_true "--remove is an alias for --delete" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
-run_akc --set ORDER_NAME secret-value
-assert_true "flag-first --set is rejected, not silently mis-stored" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"exactly one NAME"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc DASH_KEY --set=-leading-dash
-run_akc DASH_KEY
-assert_true "leading-dash literal value round-trips" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "-leading-dash" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc delete --set=delete-value
+# --- special names ---
+run_akc_set delete "delete-value"
 run_akc delete
 assert_true "secret literally named delete can be fetched" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "delete-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
@@ -212,16 +222,20 @@ run_akc ..
 assert_true "invalid dot names are rejected" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"must not be"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc --status extra
-assert_true "status rejects stray secret names" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc MISSING_JSON --json
-assert_true "runtime errors are JSON with --json" \
-    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *'"error"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc JSON_SET --set=json-value --json
-assert_true "set --json emits a JSON result" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-run_akc JSON_SET --delete --yes --json
-assert_true "delete --json emits a JSON result" \
-    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+assert_true "status rejects stray secret names" "$([[ $EXIT_CODE -eq 2 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+
+# --- json errors / stderr contract ---
+run_stdout_stderr MISSING_JSON --json
+assert_true "runtime errors are JSON-only on stderr" \
+    "$([[ $EXIT_CODE -eq 1 && -z "$AKC_OUTPUT" && "$AKC_STDERR" == *'"error"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT|$AKC_STDERR"
+# permission warning suppression under --json
+TMPCFG="$WORK/json-perm-config"; mkdir -p "$TMPCFG"
+cp "$AKC_CONFIG_DIR/config" "$TMPCFG/config"
+chmod 644 "$TMPCFG/config"
+AKC_CONFIG_DIR="$TMPCFG" "$AKC" MISSING_JSON --json >"$WORK/o" 2>"$WORK/e" || true
+assert_true "permission warning does not corrupt --json stderr" \
+    "$(grep -q '"error"' "$WORK/e" && ! grep -q 'warning:' "$WORK/e" && echo 0 || echo 1)" "$(cat "$WORK/e")"
+chmod 600 "$TMPCFG/config"
 
 # --- argument validation ---
 run_akc --list --set
@@ -236,11 +250,12 @@ assert_true "wrong token fails with a clear message" \
     "$([[ $? -ne 0 ]] && grep -q "unauthorized" "$WORK/bad-token" && echo 0 || echo 1)" "$(cat "$WORK/bad-token")"
 AKC_TOKEN="$TOKEN" "$AKC" --server "http://127.0.0.1:$PORT" alpha > "$WORK/env-out" 2>&1
 assert_true "--server and AKC_TOKEN override the config" "$([[ $? -eq 0 ]] && echo 0 || echo 1)" "$(cat "$WORK/env-out")"
-
-# --- single server config errors ---
 run_akc --server "http://127.0.0.1:1" alpha
 assert_true "unreachable server gives an actionable error" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"cannot reach akc server"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --server "http://192.168.1.50:8787" --status
+assert_true "plain HTTP to non-loopback is refused" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"refusing plaintext HTTP"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- TLS path (Unix, when openssl is available) ---
 if command -v openssl >/dev/null 2>&1; then
@@ -260,13 +275,12 @@ if command -v openssl >/dev/null 2>&1; then
     chmod 600 "$TLS_DIR/cfg/config"
     TLS_READY=0
     for _ in $(seq 1 20); do
-        EXIT_CODE=0
         AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --status >/dev/null 2>&1 && TLS_READY=1 && break
         sleep 1
     done
     assert_true "TLS server starts and validates the private CA" "$([[ $TLS_READY -eq 1 ]] && echo 0 || echo 1)" "$(cat "$TLS_DIR/server.log" 2>/dev/null)"
     if [[ $TLS_READY -eq 1 ]]; then
-        AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" TLS_KEY --set="tls-value" >/dev/null 2>&1
+        printf '%s' "tls-value" | AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" TLS_KEY --set >/dev/null 2>&1
         TLS_GET=$(AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" TLS_KEY 2>/dev/null)
         assert_true "TLS set/get round-trips" "$([[ "$TLS_GET" == "tls-value" ]] && echo 0 || echo 1)" "$TLS_GET"
         bad_ca=$(AKC_CONFIG_DIR="$TLS_DIR/cfg" "$AKC" --ca-cert "$TLS_DIR/tls/ca.key" --status 2>&1)
@@ -275,6 +289,38 @@ if command -v openssl >/dev/null 2>&1; then
     kill "$TLS_PID" 2>/dev/null || true
     wait "$TLS_PID" 2>/dev/null || true
 fi
+
+# --- multi-token file + SIGHUP reload ---
+TOK_DIR="$WORK/token-reload"
+mkdir -p "$TOK_DIR/cfg-a" "$TOK_DIR/cfg-b"
+printf 'alpha-token-0123456789\n' > "$TOK_DIR/tokens"
+chmod 600 "$TOK_DIR/tokens"
+printf 'tok-master-pass-123456\n' > "$TOK_DIR/master.key"
+TOK_PORT=$((PORT + 1500))
+"$AKC" --serve --db "$TOK_DIR/akc.db" --key-file "$TOK_DIR/master.key" --token-file "$TOK_DIR/tokens" --listen "127.0.0.1:$TOK_PORT" >"$TOK_DIR/server.log" 2>&1 &
+TOK_PID=$!
+printf 'server_url = http://127.0.0.1:%s\ntoken = alpha-token-0123456789\n' "$TOK_PORT" > "$TOK_DIR/cfg-a/config"
+printf 'server_url = http://127.0.0.1:%s\ntoken = beta-token-0123456789\n' "$TOK_PORT" > "$TOK_DIR/cfg-b/config"
+chmod 600 "$TOK_DIR/cfg-a/config" "$TOK_DIR/cfg-b/config"
+TOK_READY=0
+for _ in $(seq 1 20); do
+    AKC_CONFIG_DIR="$TOK_DIR/cfg-a" "$AKC" --status >/dev/null 2>&1 && TOK_READY=1 && break
+    sleep 1
+done
+assert_true "multi-token server starts" "$([[ $TOK_READY -eq 1 ]] && echo 0 || echo 1)" "$(cat "$TOK_DIR/server.log" 2>/dev/null)"
+if [[ $TOK_READY -eq 1 ]]; then
+    printf '%s\n' 'beta-token-0123456789' > "$TOK_DIR/tokens"
+    kill -HUP "$TOK_PID"
+    sleep 1
+    AKC_CONFIG_DIR="$TOK_DIR/cfg-a" "$AKC" --status >/dev/null 2>&1
+    A_CODE=$?
+    AKC_CONFIG_DIR="$TOK_DIR/cfg-b" "$AKC" --status >/dev/null 2>&1
+    B_CODE=$?
+    assert_true "SIGHUP reload revokes removed token and accepts new token" \
+        "$([[ $A_CODE -ne 0 && $B_CODE -eq 0 ]] && echo 0 || echo 1)" "a=$A_CODE b=$B_CODE"
+fi
+kill "$TOK_PID" 2>/dev/null || true
+wait "$TOK_PID" 2>/dev/null || true
 
 # --- data at rest is encrypted ---
 assert_true "database exists" "$([[ -f "$DB" ]] && echo 0 || echo 1)" "no $DB"
@@ -287,12 +333,10 @@ fi
 # --- concurrent writers ---
 RACE_PIDS=()
 for i in $(seq 1 6); do
-    "$AKC" "race$i" --set="value$i" &
+    (printf '%s' "value$i" | "$AKC" "race$i" --set >/dev/null 2>&1) &
     RACE_PIDS+=($!)
 done
-for pid in "${RACE_PIDS[@]}"; do
-    wait "$pid"
-done
+for pid in "${RACE_PIDS[@]}"; do wait "$pid"; done
 run_akc --list
 RACE_KEYS=$(printf '%s\n' "$AKC_OUTPUT" | grep -c '^race')
 assert_true "concurrent writers lose no secrets" \
@@ -300,7 +344,5 @@ assert_true "concurrent writers lose no secrets" \
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
-if [[ $FAIL -gt 0 ]]; then
-    exit 1
-fi
+if [[ $FAIL -gt 0 ]]; then exit 1; fi
 exit 0

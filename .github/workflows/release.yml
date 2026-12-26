@@ -54,6 +54,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -104,9 +106,11 @@ jobs:
           # No checkout in this job, so gh cannot infer the repository.
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          MANUAL_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           gh release view "$TAG" > /dev/null 2>&1 || \
             gh release create "$TAG" --title "akc ${TAG#v}" --generate-notes
           gh release upload "$TAG" dist/* --clobber
-          gh release edit "$TAG" --latest
+          # Only automatic tag builds become "latest"; manual rebuilds of old tags do not.
+          if [ -z "${MANUAL_TAG:-}" ]; then gh release edit "$TAG" --latest; fi

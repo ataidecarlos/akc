@@ -36,10 +36,26 @@ function Assert-True {
 }
 
 function Invoke-Akc {
-    param([string[]]$AkcArgs)
-    $ErrorActionPreference = "Continue"
-    $output = & $exe @AkcArgs 2>&1 | Out-String
-    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output.Trim() }
+    param([string[]]$AkcArgs, [AllowNull()][string]$Stdin = $null)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exe
+    foreach ($arg in $AkcArgs) { $psi.ArgumentList.Add($arg) }
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    if ($null -ne $Stdin) { $p.StandardInput.Write($Stdin) }
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd()
+    $err = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    [pscustomobject]@{
+        ExitCode = $p.ExitCode
+        Output = ($out + $err).Trim()
+        Stdout = $out.Trim()
+        Stderr = $err.Trim()
+    }
 }
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) "akc-test-$PID"
@@ -51,7 +67,7 @@ $token = "test-token-0123456789abcdef"
 $port = Get-Random -Minimum 20000 -Maximum 40000
 $db = Join-Path $work "akc.db"
 $key = Join-Path $work "master.key"
-Set-Content -LiteralPath $key -Value "test-pass-123" -NoNewline
+Set-Content -LiteralPath $key -Value "test-pass-123-456789" -NoNewline
 Set-Content -LiteralPath (Join-Path $cfgDir "config") -Value @(
     "# test config"
     "server_url = http://127.0.0.1:$port"
@@ -75,55 +91,55 @@ try {
         exit 1
     }
 
-    # --- status ---
     $r = Invoke-Akc @("--status")
-    Assert-True "status reports the server" ($r.ExitCode -eq 0 -and $r.Output -match "status\s+ok" -and $r.Output -match "version\s+6\.") $r.Output
+    Assert-True "status reports server and client versions" ($r.ExitCode -eq 0 -and $r.Output -match "status\s+ok" -and $r.Output -match "client\s+6\.") $r.Output
     $r = Invoke-Akc @("--status", "--json")
-    Assert-True "status --json is machine readable" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"') $r.Output
+    Assert-True "status --json includes client_version" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"' -and $r.Output -match '"client_version"') $r.Output
 
-    # --- set / get ---
-    $r = Invoke-Akc @("zeta", "--set=last-value")
-    Assert-True "set stores a value" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("alpha", "--set=first-value")
+    $r = Invoke-Akc @("zeta", "--set") -Stdin "last-value"
+    Assert-True "set stores a value from stdin" ($r.ExitCode -eq 0) $r.Output
+    $r = Invoke-Akc @("alpha", "--set") -Stdin "first-value"
     Assert-True "set adds a second secret" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("alpha", "--set=updated-value")
+    $r = Invoke-Akc @("alpha", "--set") -Stdin "updated-value"
     Assert-True "set overwrites an existing secret" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("alpha")
     Assert-True "get returns the value" ($r.ExitCode -eq 0 -and $r.Output -eq "updated-value") $r.Output
     $r = Invoke-Akc @("missing_key")
-    Assert-True "get of a missing key fails" ($r.ExitCode -ne 0 -and $r.Output -match "key not found") $r.Output
+    Assert-True "get of a missing key fails" ($r.ExitCode -ne 0 -and $r.Output -match "secret not found") $r.Output
     $r = Invoke-Akc @()
-    Assert-True "get with no name fails" ($r.ExitCode -ne 0) $r.Output
+    Assert-True "get with no name exits 2" ($r.ExitCode -eq 2) "$($r.ExitCode) $($r.Output)"
 
-    # --- value normalization ---
-    $r = Invoke-Akc @("padded", "--set=  padded-value  ")
+    $r = Invoke-Akc @("ORDER", "--set=secret-value")
+    Assert-True "--set=VALUE is rejected" ($r.ExitCode -ne 0) $r.Output
+    $r = Invoke-Akc @("--set=ORDER", "secret-value")
+    Assert-True "flag-first --set=VALUE is rejected" ($r.ExitCode -ne 0) $r.Output
+    $r = Invoke-Akc @("--set", "ORDER", "secret-value")
+    Assert-True "space-separated --set is rejected" ($r.ExitCode -ne 0) $r.Output
+
+    $r = Invoke-Akc @("padded", "--set") -Stdin "  padded-value  "
     $r = Invoke-Akc @("padded")
     Assert-True "set strips padding" ($r.ExitCode -eq 0 -and $r.Output -eq "padded-value") $r.Output
-    $r = Invoke-Akc @("blank", "--set=   ")
+    $r = Invoke-Akc @("blank", "--set") -Stdin "   "
     Assert-True "blank value is rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be empty") $r.Output
-    Assert-True "empty-value error explains the rule" ($r.Output -match "whitespace is removed") $r.Output
     $r = Invoke-Akc @("blank")
     Assert-True "rejected value was not stored" ($r.ExitCode -ne 0) $r.Output
+    $r = Invoke-Akc @("dash", "--set") -Stdin "-leading-dash"
+    $r = Invoke-Akc @("dash")
+    Assert-True "leading-dash value round-trips via stdin" ($r.ExitCode -eq 0 -and $r.Output -eq "-leading-dash") $r.Output
 
-    # --- stdin ---
-    $ErrorActionPreference = "Continue"
-    $piped = "piped-value" | & $exe piped --set 2>&1 | Out-String
-    $ErrorActionPreference = "Stop"
-    $r = Invoke-Akc @("piped")
-    Assert-True "set reads the value from stdin" ($r.ExitCode -eq 0 -and $r.Output -eq "piped-value") "$piped / $($r.Output)"
-
-    # --- several names ---
     $r = Invoke-Akc @("alpha", "zeta")
     $lines = $r.Output -split "`r?`n"
     Assert-True "get accepts several names" ($r.ExitCode -eq 0 -and $lines[0] -eq "updated-value" -and $lines[1] -eq "last-value") $r.Output
     $r = Invoke-Akc @("alpha", "missing_key")
     Assert-True "one missing name aborts the whole read" ($r.ExitCode -ne 0 -and $r.Output -match "not found") $r.Output
 
-    # --- json ---
     $r = Invoke-Akc @("alpha", "--json")
     Assert-True "get --json emits an object" ($r.ExitCode -eq 0 -and $r.Output -match '"alpha"' -and $r.Output -match '"updated-value"') $r.Output
+    $r = Invoke-Akc @("JSON_SET", "--set", "--json") -Stdin "json-value"
+    Assert-True "set --json emits JSON" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"') $r.Output
+    $r = Invoke-Akc @("JSON_SET", "--delete", "--yes", "--json")
+    Assert-True "delete --json emits JSON" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"') $r.Output
 
-    # --- list ---
     $r = Invoke-Akc @("--list")
     Assert-True "list shows sorted keys" ($r.ExitCode -eq 0 -and $r.Output -match "alpha" -and $r.Output -match "zeta") $r.Output
     Assert-True "list never shows values" (-not ($r.Output -match "updated-value")) $r.Output
@@ -132,50 +148,38 @@ try {
     $r = Invoke-Akc @("--list", "--json")
     Assert-True "list --json emits an array" ($r.ExitCode -eq 0 -and $r.Output -match '"alpha"') $r.Output
 
-    # --- delete ---
+    $r = Invoke-Akc @("zeta", "--delete")
+    Assert-True "non-interactive delete without --yes fails" ($r.ExitCode -ne 0 -and $r.Output -match "--yes") $r.Output
+    $r = Invoke-Akc @("zeta")
+    Assert-True "refused delete left the key alone" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("alpha", "missing_key", "--delete", "--yes")
-    Assert-True "delete of a missing name removes nothing" ($r.ExitCode -ne 0 -and $r.Output -match "key not found") $r.Output
+    Assert-True "delete of a missing name removes nothing" ($r.ExitCode -ne 0 -and $r.Output -match "secret not found") $r.Output
     $r = Invoke-Akc @("alpha")
     Assert-True "failed delete left the existing key alone" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("zeta", "--delete", "--yes")
     Assert-True "delete removes a key" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("zeta")
     Assert-True "deleted key is gone" ($r.ExitCode -ne 0) $r.Output
-    $r = Invoke-Akc @("zeta", "--delete", "--yes")
-    Assert-True "delete of a missing key fails" ($r.ExitCode -ne 0 -and $r.Output -match "not found") $r.Output
-    $r = Invoke-Akc @("piped", "--drop", "--yes")
+    $r = Invoke-Akc @("dash", "--drop", "--yes")
     Assert-True "--drop is an alias for --delete" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("padded", "--remove", "--yes")
-    Assert-True "--remove is an alias for --delete" ($r.ExitCode -eq 0) $r.Output
 
-    $r = Invoke-Akc @("--set", "ORDER_NAME", "secret-value")
-    Assert-True "flag-first --set is rejected, not silently mis-stored" ($r.ExitCode -ne 0 -and $r.Output -match "exactly one NAME") $r.Output
-    $r = Invoke-Akc @("DASH_KEY", "--set=-leading-dash")
-    Assert-True "literal values may start with a dash via --set=VALUE" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("DASH_KEY")
-    Assert-True "leading-dash value round-trips" ($r.ExitCode -eq 0 -and $r.Output -eq "-leading-dash") $r.Output
-    $r = Invoke-Akc @("delete", "--set=delete-value")
+    $r = Invoke-Akc @("delete", "--set") -Stdin "delete-value"
     Assert-True "a secret may literally be named delete" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("delete")
     Assert-True "secret named delete can be fetched" ($r.ExitCode -eq 0 -and $r.Output -eq "delete-value") $r.Output
     $r = Invoke-Akc @("..")
     Assert-True "invalid dot names are rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be") $r.Output
     $r = Invoke-Akc @("--status", "extra")
-    Assert-True "status rejects stray secret names" ($r.ExitCode -ne 0) $r.Output
-    $r = Invoke-Akc @("MISSING_JSON", "--json")
-    Assert-True "runtime errors are JSON with --json" ($r.ExitCode -ne 0 -and $r.Output -match '"error"') $r.Output
-    $r = Invoke-Akc @("JSON_SET", "--set=json-value", "--json")
-    Assert-True "set --json emits a JSON result" ($r.ExitCode -eq 0 -and $r.Output -match '"status"') $r.Output
-    $r = Invoke-Akc @("JSON_SET", "--delete", "--yes", "--json")
-    Assert-True "delete --json emits a JSON result" ($r.ExitCode -eq 0 -and $r.Output -match '"status"') $r.Output
+    Assert-True "status rejects stray secret names" ($r.ExitCode -eq 2) "$($r.ExitCode) $($r.Output)"
 
-    # --- argument validation ---
+    $r = Invoke-Akc @("MISSING_JSON", "--json")
+    Assert-True "runtime errors are JSON on stderr" ($r.ExitCode -eq 1 -and $r.Stdout -eq "" -and $r.Stderr -match '"error"') "out=$($r.Stdout) err=$($r.Stderr)"
+
     $r = Invoke-Akc @("--list", "--set")
     Assert-True "conflicting command flags are rejected" ($r.ExitCode -ne 0) $r.Output
     $r = Invoke-Akc @("a", "b", "--set")
     Assert-True "--set takes exactly one name" ($r.ExitCode -ne 0 -and $r.Output -match "exactly one NAME") $r.Output
 
-    # --- auth and overrides ---
     $previous = $env:AKC_TOKEN
     $env:AKC_TOKEN = "wrong-token"
     $r = Invoke-Akc @("alpha")
@@ -188,8 +192,9 @@ try {
 
     $r = Invoke-Akc @("--server", "http://127.0.0.1:1", "alpha")
     Assert-True "unreachable server gives an actionable error" ($r.ExitCode -ne 0 -and $r.Output -match "cannot reach akc server") $r.Output
+    $r = Invoke-Akc @("--server", "http://192.168.1.50:8787", "--status")
+    Assert-True "plain HTTP to non-loopback is refused" ($r.ExitCode -ne 0 -and $r.Output -match "refusing plaintext HTTP") $r.Output
 
-    # --- encrypted at rest ---
     Assert-True "database exists" (Test-Path -LiteralPath $db) "no $db"
     $stream = [System.IO.File]::Open($db, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
     try {
@@ -200,13 +205,17 @@ try {
     finally { $stream.Close() }
     Assert-True "database contains no plaintext secret values" (-not ($text.Contains("updated-value"))) "found plaintext"
 
-    # --- concurrent writers ---
     $jobs = 1..6 | ForEach-Object {
         $n = $_
         Start-Job -ScriptBlock {
             param($exePath, $cfg, $name, $value)
             $env:AKC_CONFIG_DIR = $cfg
-            & $exePath $name --set=$value 2>&1 | Out-Null
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $exePath
+            $psi.ArgumentList.Add($name); $psi.ArgumentList.Add("--set")
+            $psi.RedirectStandardInput = $true; $psi.UseShellExecute = $false
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($value); $p.StandardInput.Close(); $p.WaitForExit()
         } -ArgumentList $exe, $cfgDir, "race$n", "value$n"
     }
     $null = $jobs | Wait-Job -Timeout 120

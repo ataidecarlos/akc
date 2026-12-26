@@ -165,7 +165,6 @@ pub fn open(key: &[u8; KEY_LEN], blob: &[u8], aad: &[u8]) -> anyhow::Result<Vec<
         .map_err(|_| anyhow::anyhow!("wrong key or corrupted data"))
 }
 
-#[cfg(test)]
 pub fn encrypt_payload_with_params(
     payload: &[u8],
     password: &str,

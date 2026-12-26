@@ -23,14 +23,22 @@ pub struct Endpoint {
 }
 
 impl Config {
-    pub fn load() -> Result<Self> {
+    /// Load the client config. When `quiet` is true (for `--json`), suppress
+    /// human-readable permission warnings so stderr stays valid JSON.
+    pub fn load(quiet: bool) -> Result<Self> {
         match config_path() {
-            Some(path) => Self::load_from(&path),
+            Some(path) => Self::load_from_inner(&path, quiet),
             None => Ok(Config::default()),
         }
     }
 
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Result<Self> {
+        Self::load_from_inner(path, false)
+    }
+
+    fn load_from_inner(path: &Path, quiet: bool) -> Result<Self> {
+        let _ = quiet;
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -41,7 +49,9 @@ impl Config {
             }
         };
         #[cfg(unix)]
-        warn_if_others_can_read(path, "config");
+        if !quiet {
+            warn_if_others_can_read(path, "config");
+        }
 
         let mut config = Config::default();
         for (index, line) in text.lines().enumerate() {
@@ -53,6 +63,12 @@ impl Config {
             let (key, value) = line
                 .split_once('=')
                 .with_context(|| format!("{}: expected `key = value`", at()))?;
+            if value.contains(" #") || value.contains("\t#") {
+                bail!(
+                    "{}: inline comments are not supported; put comments on their own line",
+                    at()
+                );
+            }
             let value = value.trim().trim_matches('"');
             match key.trim() {
                 "server_url" => config.server_url = Some(value.to_string()),
@@ -301,6 +317,14 @@ mod tests {
         assert!(err.contains("unknown setting"), "{err}");
         assert!(err.contains("servr_url"), "{err}");
         assert!(err.contains(":2"), "should name the line: {err}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn inline_comments_are_rejected_with_a_clear_message() {
+        let path = write_config("server_url = http://127.0.0.1:8787 # inline\n");
+        let err = Config::load_from(&path).unwrap_err().to_string();
+        assert!(err.contains("inline comments are not supported"), "{err}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

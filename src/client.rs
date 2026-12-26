@@ -164,7 +164,10 @@ pub fn set(endpoint: &Endpoint, name: &str, value: &str, json: bool) -> Result<(
         .json(&json!({ "value": value }));
     check(send(request, endpoint)?)?;
     if json {
-        println!("{}", json!({ "status": "ok", "name": name }));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "status": "ok", "name": name }))?
+        );
     }
     Ok(())
 }
@@ -178,7 +181,10 @@ pub fn delete_many(endpoint: &Endpoint, names: &[String], json: bool) -> Result<
         .json(&json!({ "names": names }));
     check(send(request, endpoint)?)?;
     if json {
-        println!("{}", json!({ "status": "ok", "names": names }));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "status": "ok", "names": names }))?
+        );
     }
     Ok(())
 }
@@ -187,12 +193,29 @@ pub fn status(endpoint: &Endpoint, json: bool) -> Result<()> {
     let client = make_client(endpoint)?;
     let request = request_builder(&client, endpoint, reqwest::Method::GET, "/v1/status")?;
     let response = check(send(request, endpoint)?)?;
-    let payload: Value = response
+    let mut payload: Value = response
         .json()
         .context("server returned an invalid status response")?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert(
+            "client_version".to_string(),
+            json!(env!("CARGO_PKG_VERSION")),
+        );
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
+    }
+    let server_version = payload
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if server_version != env!("CARGO_PKG_VERSION") {
+        eprintln!(
+            "warning: client {} differs from server {}; consider updating one of them",
+            env!("CARGO_PKG_VERSION"),
+            server_version
+        );
     }
     let field = |name: &str| -> String {
         match payload.get(name) {
@@ -205,6 +228,7 @@ pub fn status(endpoint: &Endpoint, json: bool) -> Result<()> {
     println!("  url       {}", endpoint.server_url);
     println!("  status    {}", field("status"));
     println!("  version   {}", field("version"));
+    println!("  client    {}", field("client_version"));
     println!("  secrets   {}", field("secrets"));
     println!("  database  {}", field("database"));
     Ok(())

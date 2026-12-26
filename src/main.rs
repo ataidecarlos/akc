@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
@@ -14,6 +15,21 @@ mod upgrade;
 
 use config::Config;
 
+#[derive(Debug)]
+struct UsageError(String);
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage<T>(message: impl Into<String>) -> Result<T> {
+    Err(anyhow::Error::new(UsageError(message.into())))
+}
+
 #[derive(Parser)]
 #[command(
     name = "akc",
@@ -21,9 +37,9 @@ use config::Config;
     version,
     about = "Minimal encrypted secret store for AI agents",
     long_about = "akc is a tiny secret store for agents and humans.\n\nIt talks to an akc server over HTTPS. Once the config is written, agents only need `akc NAME`, `akc NAME --set` with stdin, `akc --list`, and `akc NAME --delete --yes`.",
-    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                    print one secret\n  printf '%s' \"$VALUE\" | akc NAME --set store a value from stdin (recommended for agents)\n  akc NAME --set=VALUE                  store a literal value\n  akc --list                            list secret names\n  akc OLD_KEY --delete --yes            delete without prompting\n  akc --status                          show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
+    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                       print one secret\n  printf '%s' \"$VALUE\" | akc NAME --set    store a value from stdin (agent path)\n  akc --list                               list secret names\n  akc OLD_KEY --delete --yes               delete without prompting\n  akc --status                             show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows;\n        AKC_CONFIG_DIR relocates the directory):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
     group(ArgGroup::new("command").args([
-        "serve", "update", "status", "set", "delete", "list", "import_vault", "rekey"
+        "serve", "update", "status", "set", "delete", "list", "import_vault", "export_vault", "rekey"
     ]))
 )]
 struct Cli {
@@ -31,61 +47,7 @@ struct Cli {
     #[arg(value_name = "NAME")]
     names: Vec<String>,
 
-    /// Run the akc server (usually inside the container)
-    #[arg(long, help_heading = "Server / database")]
-    serve: bool,
-
-    /// SQLite database path for server/admin commands
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    db: Option<PathBuf>,
-
-    /// Address for --serve to listen on (non-loopback requires TLS)
-    #[arg(
-        long,
-        value_name = "ADDR",
-        default_value = "127.0.0.1:8787",
-        help_heading = "Server / database"
-    )]
-    listen: String,
-
-    /// TLS certificate path for --serve
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    tls_cert: Option<PathBuf>,
-
-    /// TLS private key path for --serve
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    tls_key: Option<PathBuf>,
-
-    /// File containing the server bearer token
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    token_file: Option<PathBuf>,
-
-    /// Import a legacy akc vault into a fresh SQLite database, then exit
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    import_vault: Option<PathBuf>,
-
-    /// Key file for the old vault during --import-vault (defaults to --key-file)
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    vault_key_file: Option<PathBuf>,
-
-    /// Replacement master key file for --rekey
-    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
-    new_key_file: Option<PathBuf>,
-
-    /// Re-wrap the database data key under --new-key-file, then exit
-    #[arg(long, help_heading = "Server / database")]
-    rekey: bool,
-
-    /// Path of the master key file (server side)
-    #[arg(
-        long,
-        global = true,
-        env = "AKC_KEY_FILE",
-        value_name = "PATH",
-        help_heading = "Server / database"
-    )]
-    key_file: Option<PathBuf>,
-
+    // --- Client options first so `akc --help` leads with the common surface. ---
     /// Server URL (client side; plain http is only allowed on loopback)
     #[arg(
         long,
@@ -117,18 +79,12 @@ struct Cli {
     )]
     ca_cert: Option<PathBuf>,
 
-    /// Store NAME, overwriting it if present; reads VALUE from stdin unless
-    /// given as --set=VALUE (no space before =)
-    #[arg(
-        long,
-        value_name = "VALUE",
-        num_args = 0..=1,
-        require_equals = true,
-        help_heading = "Client"
-    )]
-    set: Option<Option<String>>,
+    /// Store NAME, overwriting it if present; reads the value from stdin
+    /// (hidden prompt on a terminal). Stdin must be closed when piped.
+    #[arg(long, help_heading = "Client")]
+    set: bool,
 
-    /// Remove NAME
+    /// Remove NAME; requires --yes when stdin is not a terminal
     #[arg(
         long,
         alias = "drop",
@@ -142,7 +98,7 @@ struct Cli {
     #[arg(long, help_heading = "Client")]
     list: bool,
 
-    /// Show server status
+    /// Show server status (and client version)
     #[arg(long, help_heading = "Client")]
     status: bool,
 
@@ -150,10 +106,71 @@ struct Cli {
     #[arg(long, help_heading = "Client")]
     json: bool,
 
-    /// Skip the confirmation prompt (--update, --delete)
+    /// Skip the confirmation prompt (--update, TTY --delete); required for non-TTY --delete
     #[arg(long, short = 'y', help_heading = "Client")]
     yes: bool,
 
+    // --- Server / database options ---
+    /// Run the akc server (usually inside the container)
+    #[arg(long, help_heading = "Server / database")]
+    serve: bool,
+
+    /// SQLite database path for server/admin commands
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    db: Option<PathBuf>,
+
+    /// Address for --serve to listen on (non-loopback requires TLS)
+    #[arg(
+        long,
+        value_name = "ADDR",
+        default_value = "127.0.0.1:8787",
+        help_heading = "Server / database"
+    )]
+    listen: String,
+
+    /// TLS certificate path for --serve
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    tls_cert: Option<PathBuf>,
+
+    /// TLS private key path for --serve
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    tls_key: Option<PathBuf>,
+
+    /// File containing bearer token(s), one per line (reloaded on SIGHUP)
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    token_file: Option<PathBuf>,
+
+    /// Import a legacy akc vault into a fresh SQLite database, then exit
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    import_vault: Option<PathBuf>,
+
+    /// Export the database to a portable encrypted vault, then exit
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    export_vault: Option<PathBuf>,
+
+    /// Key file for the old vault (--import-vault) or recovery key (--export-vault)
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    vault_key_file: Option<PathBuf>,
+
+    /// Replacement master key file for --rekey
+    #[arg(long, value_name = "PATH", help_heading = "Server / database")]
+    new_key_file: Option<PathBuf>,
+
+    /// Re-wrap the database data key under --new-key-file, then exit
+    #[arg(long, help_heading = "Server / database")]
+    rekey: bool,
+
+    /// Path of the master key file (server side)
+    #[arg(
+        long,
+        global = true,
+        env = "AKC_KEY_FILE",
+        value_name = "PATH",
+        help_heading = "Server / database"
+    )]
+    key_file: Option<PathBuf>,
+
+    // --- Maintenance ---
     /// Check for and install updates
     #[arg(long, help_heading = "Maintenance")]
     update: bool,
@@ -179,7 +196,12 @@ fn main() {
     let json = cli.json;
     if let Err(err) = run(cli) {
         print_error(&err, json);
-        std::process::exit(1);
+        let code = if err.downcast_ref::<UsageError>().is_some() {
+            2
+        } else {
+            1
+        };
+        std::process::exit(code);
     }
 }
 
@@ -199,10 +221,9 @@ fn print_error(err: &anyhow::Error, json: bool) {
 
 fn run(cli: Cli) -> Result<()> {
     if let Some(vault) = cli.import_vault.as_deref() {
-        ensure!(
-            cli.names.is_empty(),
-            "--import-vault does not take secret names"
-        );
+        if !cli.names.is_empty() {
+            return usage("--import-vault does not take secret names");
+        }
         let db = cli
             .db
             .clone()
@@ -216,7 +237,10 @@ fn run(cli: Cli) -> Result<()> {
         if cli.json {
             println!(
                 "{}",
-                json!({ "imported": count, "database": db.display().to_string() })
+                serde_json::to_string_pretty(&json!({
+                    "imported": count,
+                    "database": db.display().to_string()
+                }))?
             );
         } else {
             println!("Imported {count} secret(s) into {}", db.display());
@@ -224,8 +248,42 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(export) = cli.export_vault.as_deref() {
+        if !cli.names.is_empty() {
+            return usage("--export-vault does not take secret names");
+        }
+        let db = cli
+            .db
+            .clone()
+            .context("--export-vault requires --db PATH")?;
+        let key_file = cli
+            .key_file
+            .clone()
+            .context("--export-vault requires --key-file PATH (the database master key)")?;
+        let recovery_key_file = cli.vault_key_file.as_deref().unwrap_or(&key_file);
+        let count = server::export_vault(&db, &key_file, recovery_key_file, export)?;
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "exported": count,
+                    "path": export.display().to_string()
+                }))?
+            );
+        } else {
+            println!(
+                "Exported {count} secret(s) to {} (encrypted under {})",
+                export.display(),
+                recovery_key_file.display()
+            );
+        }
+        return Ok(());
+    }
+
     if cli.rekey {
-        ensure!(cli.names.is_empty(), "--rekey does not take secret names");
+        if !cli.names.is_empty() {
+            return usage("--rekey does not take secret names");
+        }
         let db = cli.db.clone().context("--rekey requires --db PATH")?;
         let old_key_file = cli
             .key_file
@@ -239,11 +297,14 @@ fn run(cli: Cli) -> Result<()> {
         if cli.json {
             println!(
                 "{}",
-                json!({ "status": "ok", "database": db.display().to_string() })
+                serde_json::to_string_pretty(&json!({
+                    "status": "ok",
+                    "database": db.display().to_string()
+                }))?
             );
         } else {
             println!(
-                "Re-keyed {}. Replace {} with {} and restart the server.",
+                "Re-keyed {}. Replace {} with {} (chown 99:100, chmod 600 in the container) and restart the server.",
                 db.display(),
                 old_key_file.display(),
                 new_key_file.display()
@@ -253,8 +314,10 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if cli.serve {
-        ensure!(cli.names.is_empty(), "--serve does not take secret names");
-        let token = resolve_server_token(&cli)?;
+        if !cli.names.is_empty() {
+            return usage("--serve does not take secret names");
+        }
+        let (tokens, token_file) = resolve_server_tokens(&cli)?;
         let args = server::ServerArgs {
             db: cli.db.clone().context("--serve requires --db PATH")?,
             listen: cli.listen.clone(),
@@ -262,7 +325,8 @@ fn run(cli: Cli) -> Result<()> {
                 .key_file
                 .clone()
                 .context("--serve requires --key-file PATH")?,
-            token,
+            tokens,
+            token_file,
             tls_cert: cli.tls_cert.clone(),
             tls_key: cli.tls_key.clone(),
         };
@@ -271,11 +335,13 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if cli.update {
-        ensure!(cli.names.is_empty(), "--update does not take secret names");
+        if !cli.names.is_empty() {
+            return usage("--update does not take secret names");
+        }
         return upgrade::run(cli.force, cli.yes, cli.to.as_deref());
     }
 
-    let config = Config::load()?;
+    let config = Config::load(cli.json)?;
     let endpoint = config.endpoint(
         cli.server.as_deref(),
         cli.token.as_deref(),
@@ -283,61 +349,64 @@ fn run(cli: Cli) -> Result<()> {
     )?;
 
     if cli.status {
-        ensure!(cli.names.is_empty(), "--status does not take secret names");
+        if !cli.names.is_empty() {
+            return usage("--status does not take secret names");
+        }
         return client::status(&endpoint, cli.json);
     }
     if cli.list {
         return client::list(&endpoint, &cli.names, cli.json);
     }
-    if let Some(value) = cli.set.as_ref() {
+    if cli.set {
         let [name] = cli.names.as_slice() else {
-            bail!("--set takes exactly one NAME (use `akc NAME --set` or `akc NAME --set=VALUE`)");
+            return usage(
+                "--set takes exactly one NAME (use `printf '%s' \"$VALUE\" | akc NAME --set`)",
+            );
         };
         db::validate_name(name)?;
-        let raw = match value {
-            Some(value) => value.clone(),
-            None => read_value()?,
-        };
+        let raw = read_value()?;
         let value = normalize_value(&raw)?;
         return client::set(&endpoint, name, &value, cli.json);
     }
     if cli.delete {
-        ensure!(!cli.names.is_empty(), "no secret name given");
+        if cli.names.is_empty() {
+            return usage("no secret name given");
+        }
+        if !cli.yes && !confirm_delete(&cli.names)? {
+            println!("cancelled; nothing was deleted");
+            return Ok(());
+        }
         for name in &cli.names {
             db::validate_name(name)?;
-        }
-        if !cli.yes {
-            confirm_delete(&cli.names)?;
         }
         return client::delete_many(&endpoint, &cli.names, cli.json);
     }
 
-    ensure!(
-        !cli.names.is_empty(),
-        "no secret name given (run `akc --help` for examples)"
-    );
+    if cli.names.is_empty() {
+        return usage("no secret name given (run `akc --help` for examples)");
+    }
     for name in &cli.names {
         db::validate_name(name)?;
     }
     client::get(&endpoint, &cli.names, cli.json)
 }
 
-fn resolve_server_token(cli: &Cli) -> Result<String> {
+fn resolve_server_tokens(cli: &Cli) -> Result<(Vec<String>, Option<PathBuf>)> {
     if let Some(path) = cli.token_file.as_deref() {
         #[cfg(unix)]
         config::warn_if_others_can_read(path, "token file");
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read token file {}", path.display()))?;
-        let token = raw.trim();
-        ensure!(!token.is_empty(), "token file {} is empty", path.display());
-        return Ok(token.to_string());
+        let tokens = server::parse_token_lines(&raw);
+        ensure!(!tokens.is_empty(), "token file {} is empty", path.display());
+        return Ok((tokens, Some(path.to_path_buf())));
     }
     let token = cli
         .token
         .as_deref()
         .context("--serve requires --token-file PATH, --token TOKEN, or AKC_TOKEN")?;
     ensure!(!token.is_empty(), "token must not be empty");
-    Ok(token.to_string())
+    Ok((vec![token.to_string()], None))
 }
 
 fn normalize_value(raw: &str) -> Result<String> {
@@ -360,19 +429,16 @@ fn read_value() -> Result<String> {
     Ok(raw)
 }
 
-fn confirm_delete(names: &[String]) -> Result<()> {
+/// Returns Ok(true) to proceed with deletion, Ok(false) to cancel cleanly.
+fn confirm_delete(names: &[String]) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
-        return Ok(());
+        bail!("non-interactive --delete requires --yes");
     }
     print!("Delete {}? [y/N] ", names.join(", "));
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    ensure!(
-        answer.trim().eq_ignore_ascii_case("y"),
-        "cancelled; nothing was deleted"
-    );
-    Ok(())
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
 #[cfg(test)]
@@ -403,34 +469,12 @@ mod tests {
     }
 
     #[test]
-    fn flag_first_set_does_not_silently_store_wrong_name() {
-        // --set with a space-separated value must not exit successfully with a
-        // shifted name/value pair; only stdin or --set=VALUE is accepted.
-        let parsed = Cli::try_parse_from(["akc", "--set", "NAME", "VALUE"]);
-        // clap may parse two positional names; run() rejects that as not
-        // exactly one NAME. What matters is that it is not accepted silently.
-        if let Ok(cli) = parsed {
-            assert_eq!(cli.names.len(), 2);
-            assert!(cli.set.as_ref().is_some_and(|v| v.is_none()));
-        }
-        let parsed = Cli::try_parse_from(["akc", "NAME", "--set=VALUE"]).unwrap();
-        assert_eq!(parsed.names, vec!["NAME"]);
-        assert_eq!(
-            parsed
-                .set
-                .as_ref()
-                .and_then(|v| v.as_deref())
-                .map(str::to_string),
-            Some("VALUE".to_string())
-        );
-        let parsed = Cli::try_parse_from(["akc", "NAME", "--set=-secret"]).unwrap();
-        assert_eq!(
-            parsed
-                .set
-                .as_ref()
-                .and_then(|v| v.as_deref())
-                .map(str::to_string),
-            Some("-secret".to_string())
-        );
+    fn set_takes_no_inline_value() {
+        assert!(Cli::try_parse_from(["akc", "NAME", "--set"]).is_ok());
+        assert!(Cli::try_parse_from(["akc", "NAME", "--set=VALUE"]).is_err());
+        assert!(Cli::try_parse_from(["akc", "--set=VALUE", "NAME"]).is_err());
+        let parsed = Cli::try_parse_from(["akc", "--set", "NAME", "VALUE"]).unwrap();
+        assert_eq!(parsed.names.len(), 2);
+        assert!(parsed.set);
     }
 }

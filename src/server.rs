@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::rejection::JsonRejection;
@@ -18,13 +18,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::read_key_file;
+use crate::crypto::{self, KdfParams};
 use crate::db::{Db, KeyNotFound};
 
 pub struct ServerArgs {
     pub db: PathBuf,
     pub listen: String,
     pub key_file: PathBuf,
-    pub token: String,
+    pub tokens: Vec<String>,
+    pub token_file: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
 }
@@ -32,7 +34,7 @@ pub struct ServerArgs {
 #[derive(Clone)]
 struct AppState {
     db: Arc<Mutex<Db>>,
-    token_hash: Arc<[u8; 32]>,
+    token_hashes: Arc<RwLock<Vec<[u8; 32]>>>,
 }
 
 #[derive(Deserialize)]
@@ -138,11 +140,14 @@ async fn serve_async(args: ServerArgs) -> Result<()> {
     let master = read_key_file(&args.key_file)?;
     let db = Db::open(&args.db, &master)
         .with_context(|| format!("cannot open database {}", args.db.display()))?;
-    let token_hash = Arc::new(hash_token(&args.token));
+    let token_hashes = Arc::new(RwLock::new(
+        args.tokens.iter().map(|token| hash_token(token)).collect(),
+    ));
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
-        token_hash,
+        token_hashes,
     };
+    spawn_token_reload(state.clone(), args.token_file.clone());
 
     let protected = Router::new()
         .route("/v1/status", get(status))
@@ -176,6 +181,55 @@ async fn serve_async(args: ServerArgs) -> Result<()> {
     Ok(())
 }
 
+/// Parse one bearer token per line; blank lines and `#` comments are ignored.
+pub fn parse_token_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn spawn_token_reload(state: AppState, token_file: Option<PathBuf>) {
+    #[cfg(unix)]
+    if let Some(path) = token_file {
+        tokio::spawn(async move {
+            let mut signal =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(signal) => signal,
+                    Err(err) => {
+                        eprintln!("warning: cannot install token reload signal handler: {err}");
+                        return;
+                    }
+                };
+            while signal.recv().await.is_some() {
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        let tokens = parse_token_lines(&raw);
+                        if tokens.is_empty() {
+                            eprintln!(
+                                "warning: token reload skipped: {} has no tokens",
+                                path.display()
+                            );
+                            continue;
+                        }
+                        let hashes: Vec<[u8; 32]> =
+                            tokens.iter().map(|token| hash_token(token)).collect();
+                        let count = hashes.len();
+                        if let Ok(mut guard) = state.token_hashes.write() {
+                            *guard = hashes;
+                            eprintln!("reloaded {count} bearer token(s) from {}", path.display());
+                        }
+                    }
+                    Err(err) => eprintln!("warning: token reload failed: {err}"),
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (state, token_file);
+}
+
 /// Import a legacy vault into a fresh SQLite database and exit. The new
 /// database master key and the old vault key can be different files.
 pub fn import_vault(
@@ -197,7 +251,61 @@ pub fn rekey(db_path: &Path, old_key_file: &Path, new_key_file: &Path) -> Result
     let new_master = read_key_file(new_key_file)?;
     let mut db = Db::open(db_path, &old_master)
         .with_context(|| format!("cannot open database {}", db_path.display()))?;
-    db.rekey(&new_master)
+    db.rekey(&new_master)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(new_key_file)?.permissions();
+        if perms.mode() & 0o777 != 0o600 {
+            perms.set_mode(0o600);
+            std::fs::set_permissions(new_key_file, perms)?;
+        }
+    }
+    Ok(())
+}
+
+/// Export every secret to a portable legacy-format encrypted vault under a
+/// recovery key. The output can be restored with `--import-vault`.
+pub fn export_vault(
+    db_path: &Path,
+    key_file: &Path,
+    recovery_key_file: &Path,
+    export_path: &Path,
+) -> Result<usize> {
+    let master = read_key_file(key_file)?;
+    let recovery_key = read_key_file(recovery_key_file)?;
+    let db = Db::open(db_path, &master)
+        .with_context(|| format!("cannot open database {}", db_path.display()))?;
+    let entries = db.export_entries()?;
+    let mut secrets = serde_json::Map::new();
+    for (name, value) in &entries {
+        secrets.insert(name.clone(), Value::String(value.clone()));
+    }
+    let payload = serde_json::to_vec(&json!({ "version": 1, "secrets": secrets }))?;
+    let encrypted =
+        crypto::encrypt_payload_with_params(&payload, &recovery_key, KdfParams::DEFAULT)?;
+    if let Some(parent) = export_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(export_path)
+        .with_context(|| format!("cannot write export {}", export_path.display()))?;
+    use std::io::Write;
+    file.write_all(&encrypted)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(export_path)?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(export_path, perms)?;
+    }
+    Ok(entries.len())
 }
 
 fn hash_token(token: &str) -> [u8; 32] {
@@ -224,7 +332,15 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-    if !token_matches(&state.token_hash, header.trim()) {
+    let supplied = header.trim();
+    let hashes = state
+        .token_hashes
+        .read()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "token lock failed"))?;
+    if !hashes
+        .iter()
+        .any(|expected| token_matches(expected, supplied))
+    {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid token"));
     }
     Ok(())
@@ -302,7 +418,7 @@ async fn get_secret(
         Some(value) => Ok(Json(json!({ "name": name, "value": value }))),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,
-            format!("key not found: {name}"),
+            format!("secret not found: {name}"),
         )),
     }
 }
@@ -379,9 +495,53 @@ mod tests {
     }
 
     #[test]
+    fn token_file_accepts_multiple_lines_and_comments() {
+        let tokens = parse_token_lines("# devices\n\nalpha\n beta \n# old\n");
+        assert_eq!(tokens, vec!["alpha", "beta"]);
+    }
+
+    #[test]
     fn token_hashing_compares_constant_time() {
         let hash = hash_token("synthetic-token");
         assert!(token_matches(&hash, "synthetic-token"));
         assert!(!token_matches(&hash, "wrong-token"));
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_vault_roundtrips_with_separate_recovery_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "akc-export-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("akc.db");
+        let key = dir.join("master.key");
+        let recovery = dir.join("recovery.key");
+        std::fs::write(&key, "master-pass-1234567890\n").unwrap();
+        std::fs::write(&recovery, "recovery-pass-1234567890\n").unwrap();
+        let master = read_key_file(&key).unwrap();
+        let mut db = Db::open(&db_path, &master).unwrap();
+        db.set("a", "1").unwrap();
+        db.set("b", "2").unwrap();
+        drop(db);
+        let export = dir.join("backup.akc");
+        let count = export_vault(&db_path, &key, &recovery, &export).unwrap();
+        assert_eq!(count, 2);
+        let entries = crate::db::read_legacy_vault(&export, &recovery).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string())
+            ]
+        );
+        assert!(export_vault(&db_path, &key, &recovery, &export).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

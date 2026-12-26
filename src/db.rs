@@ -26,7 +26,7 @@ pub struct KeyNotFound(pub String);
 
 impl fmt::Display for KeyNotFound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "key not found: {}", self.0)
+        write!(f, "secret not found: {}", self.0)
     }
 }
 
@@ -223,9 +223,28 @@ impl Db {
     }
 
     pub fn ping(&self) -> Result<()> {
+        // Touch the schema and metadata so a damaged/missing table is not
+        // reported as healthy by a trivial `SELECT 1`.
         self.conn
-            .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+            .query_row("SELECT COUNT(*) FROM meta", [], |row| row.get::<_, i64>(0))?;
+        self.conn
+            .query_row("SELECT COUNT(*) FROM secrets", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
         Ok(())
+    }
+
+    /// Return every secret as decrypted `(name, value)` pairs, sorted by name.
+    pub fn export_entries(&self) -> Result<Vec<(String, String)>> {
+        let names = self.list_names()?;
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let value = self
+                .get(&name)?
+                .with_context(|| format!("secret disappeared during export: {name}"))?;
+            entries.push((name, value));
+        }
+        Ok(entries)
     }
 
     /// Re-wrap the data key under a new master key. Secrets themselves are not
@@ -599,6 +618,17 @@ mod tests {
         drop(db);
         let err = Db::open(&path, "master-pass").err().unwrap().to_string();
         assert!(err.contains("missing kdf_salt"), "{err}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ping_detects_missing_schema_tables() {
+        let path = temp_path("ping-damage");
+        let db = Db::open(&path, "master-pass").unwrap();
+        db.ping().unwrap();
+        db.conn.execute_batch("DROP TABLE secrets;").unwrap();
+        assert!(db.ping().is_err());
+        drop(db);
         cleanup(&path);
     }
 

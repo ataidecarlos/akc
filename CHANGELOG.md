@@ -64,6 +64,12 @@ and humans.
   `--help`. Permission warnings cover config, token, key and TLS key files.
 - Added MIT `LICENSE`, Cargo metadata, CI Docker build/smoke job, TLS integration
   coverage on Unix, and corrected GHCR `latest` tagging.
+- **Multi-token file + SIGHUP reload:** `--token-file` accepts one token per line (comments/blank lines ignored); `SIGHUP` reloads hashes without restart, so revoking one device does not lock out others.
+- **Portable encrypted export:** `akc --export-vault` writes the legacy encrypted container under a separate recovery key, restorable with `--import-vault`; `--rekey` tightens the new key file to mode 600.
+- **`--status`** now includes the client version and warns on client/server skew; `--json` shapes are pretty-printed and documented.
+- **Bootstrap script:** `scripts/setup-server.sh` generates master key, token, private CA and a SAN-correct certificate (DNS or IP literal), sets modes/ownership, and prints the container/client commands.
+- **Safety fixes:** `--set` has no inline value (stdin only); non-TTY `--delete` requires `--yes`; runtime errors with `--json` are JSON-only (permission warnings suppressed); missing names are usage exit 2; invalid `.`/`..` rejected; secret wording is `secret not found`; healthcheck queries real schema tables; restore docs require removing stale WAL/SHM; backups use `umask 077` + `chmod 600`; inline config comments produce a clear error.
+- **Docs/packaging:** README leads with the agent paragraph, adds badges/name expansion/generic Docker variables, clarifies token blast radius and visible DB metadata, documents 15 s timeout, last-writer-wins, TLS healthcheck limitation, key-directory snapshot risk and `--export-vault` backup loop. Release workflow checks out the requested tag and only auto-promotes automatic tag builds to latest; Docker workflow builds amd64+arm64.
 
 ### Removed
 
@@ -159,7 +165,7 @@ at the end of this section.
   never appear in `argv` where any local process could read it from `ps`. A
   terminal gets a hidden prompt instead of a visible one, which would leave the
   value in the scrollback. `--set ""` is an explicitly empty value and is
-  rejected ÔÇö a different thing from `--set`, and from `--set "   "`.
+  rejected — a different thing from `--set`, and from `--set "   "`.
 - **`--rotate`**, replacing `change-password`, with `--new-key-file` and
   `--new-password` for non-interactive use. The vault is a single blob, so this
   is one re-encrypt rather than a loop over secrets, and it costs the same
@@ -170,7 +176,7 @@ at the end of this section.
   only way to run akc there was to build it.
 - **`scripts/build-release-macos.sh`**, which cross-builds all five assets from a
   Mac using `cargo-xwin` for the MSVC Windows targets and `cargo-zigbuild` for the
-  musl Linux ones ÔÇö so a release no longer needs a Windows box and a WSL box.
+  musl Linux ones — so a release no longer needs a Windows box and a WSL box.
 - **A write lock on every write**, on `<vault>.lock`, held across the whole
   read-modify-write cycle and reloading inside it. Add `*.lock` to your
   `.gitignore`.
@@ -287,7 +293,7 @@ release, so for them it is a first install rather than an upgrade.
 ### Changed
 
 - **Breaking: release assets are architecture-explicit.** `akc.exe` was a single
-  file that could only be one architecture ÔÇö it was in fact ARM64 while the
+  file that could only be one architecture — it was in fact ARM64 while the
   release README described it as "Windows x64", so x64 users received a binary
   they could not run. Assets are now `akc-windows-x86_64.exe`,
   `akc-windows-aarch64.exe`, `akc-linux-x86_64` and `akc-linux-aarch64`.

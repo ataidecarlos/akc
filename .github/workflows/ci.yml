@@ -78,9 +78,9 @@ jobs:
           printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$D/keys/tls/ext.cnf"
           openssl x509 -req -in "$D/keys/tls/req.csr" -CA "$D/data/tls/ca.pem" -CAkey "$D/keys/tls/ca.key" -CAcreateserial -out "$D/data/tls/cert.pem" -days 1 -extfile "$D/keys/tls/ext.cnf" >/dev/null 2>&1
           rm -f "$D/keys/tls/req.csr" "$D/keys/tls/ext.cnf" "$D/data/tls/ca.srl"
-          sudo chown -R 99:100 "$D/data" "$D/keys"
           chmod 600 "$D/keys/master.key" "$D/keys/token" "$D/keys/tls/key.pem" "$D/keys/tls/ca.key"
           chmod 644 "$D/data/tls/cert.pem" "$D/data/tls/ca.pem"
+          sudo chown -R 99:100 "$D/data" "$D/keys"
           docker run --rm --platform ${{ matrix.platform }} -v "$D/data:/data" -v "$D/keys:/keys" akc:ci \
             --init-db --db /data/akc.db --key-file /keys/master.key
           docker run -d --name akc-ci --platform ${{ matrix.platform }} \

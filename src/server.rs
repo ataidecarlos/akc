@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
@@ -161,6 +161,8 @@ async fn serve_async(args: ServerArgs) -> Result<()> {
     let app = Router::new()
         .route("/v1/healthz", get(healthz))
         .merge(protected)
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(state);
 
@@ -205,29 +207,43 @@ fn spawn_token_reload(state: AppState, token_file: Option<PathBuf>) {
             while signal.recv().await.is_some() {
                 match std::fs::read_to_string(&path) {
                     Ok(raw) => {
+                        crate::config::warn_if_others_can_read(&path, "token file");
                         let tokens = parse_token_lines(&raw);
-                        if tokens.is_empty() {
-                            eprintln!(
-                                "warning: token reload skipped: {} has no tokens",
-                                path.display()
-                            );
-                            continue;
-                        }
                         let hashes: Vec<[u8; 32]> =
                             tokens.iter().map(|token| hash_token(token)).collect();
                         let count = hashes.len();
                         if let Ok(mut guard) = state.token_hashes.write() {
                             *guard = hashes;
-                            eprintln!("reloaded {count} bearer token(s) from {}", path.display());
+                            if count == 0 {
+                                eprintln!(
+                                    "reloaded 0 bearer tokens from {}: all clients revoked",
+                                    path.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "reloaded {count} bearer token(s) from {}",
+                                    path.display()
+                                );
+                            }
                         }
                     }
-                    Err(err) => eprintln!("warning: token reload failed: {err}"),
+                    Err(err) => {
+                        eprintln!("warning: token reload failed, keeping previous tokens: {err}")
+                    }
                 }
             }
         });
     }
     #[cfg(not(unix))]
     let _ = (state, token_file);
+}
+
+/// Create a new empty encrypted SQLite database and exit.
+pub fn init_db(db_path: &Path, key_file: &Path) -> Result<()> {
+    let master = read_key_file(key_file)?;
+    Db::create(db_path, &master)
+        .with_context(|| format!("cannot create database {}", db_path.display()))?;
+    Ok(())
 }
 
 /// Import a legacy vault into a fresh SQLite database and exit. The new
@@ -240,8 +256,11 @@ pub fn import_vault(
 ) -> Result<usize> {
     let new_master = read_key_file(new_key_file)?;
     let entries = crate::db::read_legacy_vault(vault_path, vault_key_file)?;
-    let mut db = Db::open(db_path, &new_master)
-        .with_context(|| format!("cannot open database {}", db_path.display()))?;
+    for (name, _) in &entries {
+        crate::db::validate_name(name)?;
+    }
+    let mut db = Db::create(db_path, &new_master)
+        .with_context(|| format!("cannot create database {}", db_path.display()))?;
     db.import_secrets(&entries)
 }
 
@@ -274,6 +293,10 @@ pub fn export_vault(
 ) -> Result<usize> {
     let master = read_key_file(key_file)?;
     let recovery_key = read_key_file(recovery_key_file)?;
+    ensure!(
+        recovery_key.as_str() != master.as_str(),
+        "recovery key must differ from the database master key"
+    );
     let db = Db::open(db_path, &master)
         .with_context(|| format!("cannot open database {}", db_path.display()))?;
     let entries = db.export_entries()?;
@@ -351,6 +374,14 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
         return err.into_response();
     }
     next.run(request).await
+}
+
+async fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not found")
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -498,6 +529,7 @@ mod tests {
     fn token_file_accepts_multiple_lines_and_comments() {
         let tokens = parse_token_lines("# devices\n\nalpha\n beta \n# old\n");
         assert_eq!(tokens, vec!["alpha", "beta"]);
+        assert!(parse_token_lines("# only comments\n\n").is_empty());
     }
 
     #[test]
@@ -526,7 +558,7 @@ mod export_tests {
         std::fs::write(&key, "master-pass-1234567890\n").unwrap();
         std::fs::write(&recovery, "recovery-pass-1234567890\n").unwrap();
         let master = read_key_file(&key).unwrap();
-        let mut db = Db::open(&db_path, &master).unwrap();
+        let mut db = Db::create(&db_path, &master).unwrap();
         db.set("a", "1").unwrap();
         db.set("b", "2").unwrap();
         drop(db);
@@ -541,6 +573,10 @@ mod export_tests {
                 ("b".to_string(), "2".to_string())
             ]
         );
+        let same_key_err = export_vault(&db_path, &key, &key, &export)
+            .unwrap_err()
+            .to_string();
+        assert!(same_key_err.contains("must differ"), "{same_key_err}");
         assert!(export_vault(&db_path, &key, &recovery, &export).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }

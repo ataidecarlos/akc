@@ -1,13 +1,14 @@
 //! SQLite-backed encrypted secret store for the akc server.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -19,6 +20,8 @@ type HmacSha256 = Hmac<Sha256>;
 const SALT_LEN: usize = 32;
 const DEK_LEN: usize = 32;
 const SCHEMA_VERSION: i64 = 2;
+
+type LoadedKey = (Zeroizing<[u8; DEK_LEN]>, Zeroizing<[u8; 32]>);
 
 /// Typed error so the HTTP layer does not have to match error strings.
 #[derive(Debug)]
@@ -40,7 +43,88 @@ pub struct Db {
 }
 
 impl Db {
+    /// Open an existing, initialized database. Never creates a database: a
+    /// missing, zero-byte, or unrelated file is an error.
     pub fn open(path: &Path, master_key: &str) -> Result<Self> {
+        let metadata = std::fs::metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow!(
+                    "database {} does not exist; run `akc --init-db --db {} --key-file <master.key>` to create a new vault",
+                    path.display(),
+                    path.display()
+                )
+            } else {
+                anyhow!("cannot access database {}: {err}", path.display())
+            }
+        })?;
+        ensure!(
+            metadata.is_file(),
+            "database path {} is not a regular file",
+            path.display()
+        );
+        ensure!(
+            metadata.len() > 0,
+            "database {} is empty (0 bytes); refusing to initialize a new vault (move it aside or use --init-db on a new path)",
+            path.display()
+        );
+
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .with_context(|| format!("cannot open database {}", path.display()))?;
+        configure(&conn, path)?;
+
+        let has_meta = table_exists(&conn, "meta")?;
+        let has_secrets = table_exists(&conn, "secrets")?;
+        let has_history = table_exists(&conn, "secret_history")?;
+        ensure!(
+            has_meta || has_secrets || has_history,
+            "database {} is not an initialized akc vault (no schema); use --init-db on a new path",
+            path.display()
+        );
+        ensure!(
+            has_meta && has_secrets,
+            "database is incomplete or corrupted: missing meta or secrets table"
+        );
+        let version = meta_i64(&conn, "schema_version")?
+            .context("database is incomplete or corrupted: missing schema_version")?;
+        ensure!(
+            version >= 1,
+            "database has an invalid schema version: {version}"
+        );
+        ensure!(
+            version <= SCHEMA_VERSION,
+            "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
+        );
+
+        // Verify the master key before any migration writes to the database.
+        let (dek, name_key) = load_key(&conn, master_key)?;
+        if version == 1 {
+            let history_rows = if has_history {
+                conn.query_row("SELECT COUNT(*) FROM secret_history", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            migrate_v1_to_v2(&conn)?;
+            eprintln!(
+                "migrated database {} from schema v1 to v2 (removed {history_rows} legacy history row(s))",
+                path.display()
+            );
+        }
+
+        Ok(Db {
+            conn,
+            path: Some(path.to_path_buf()),
+            dek,
+            name_key,
+        })
+    }
+
+    /// Create a brand-new database. Fails if the path already exists, even as
+    /// an empty file, so init/import can never silently replace data.
+    pub fn create(path: &Path, master_key: &str) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -48,96 +132,58 @@ impl Db {
                 format!("cannot create database directory {}", parent.display())
             })?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("cannot open database {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
-             PRAGMA secure_delete=ON;",
-        )?;
-        harden_db_permissions(path);
-
-        let has_meta = table_exists(&conn, "meta")?;
-        let has_secrets = table_exists(&conn, "secrets")?;
-        let has_history = table_exists(&conn, "secret_history")?;
-        let fresh = !has_meta && !has_secrets && !has_history;
-
-        if fresh {
-            conn.execute_batch(
-                "CREATE TABLE meta (
-                     key TEXT PRIMARY KEY,
-                     value BLOB NOT NULL
-                 );
-                 CREATE TABLE secrets (
-                     name_id BLOB PRIMARY KEY,
-                     name_ct BLOB NOT NULL,
-                     value_ct BLOB NOT NULL,
-                     created_at TEXT NOT NULL,
-                     updated_at TEXT NOT NULL,
-                     revision INTEGER NOT NULL
-                 );",
-            )?;
-            let mut salt = vec![0u8; SALT_LEN];
-            rand::rngs::OsRng.fill_bytes(&mut salt);
-            let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-            rand::rngs::OsRng.fill_bytes(&mut *dek);
-            let mut kek = crypto::derive_key(master_key, &salt, &KdfParams::DEFAULT)?;
-            let wrapped = crypto::seal(&kek, &*dek, b"akc:dek:v1")?;
-            zeroize::Zeroize::zeroize(&mut kek);
-            let tx = conn.unchecked_transaction()?;
-            meta_set(&tx, "kdf_salt", &salt)?;
-            meta_set(&tx, "wrapped_dek", &wrapped)?;
-            meta_set(&tx, "schema_version", &SCHEMA_VERSION.to_le_bytes())?;
-            meta_set(&tx, "revision", &0i64.to_le_bytes())?;
-            tx.commit()?;
-        } else {
-            ensure!(
-                has_meta && has_secrets,
-                "database is incomplete or corrupted: missing meta or secrets table"
-            );
-            let version = meta_i64(&conn, "schema_version")?
-                .context("database is incomplete or corrupted: missing schema_version")?;
-            ensure!(
-                version >= 1,
-                "database has an invalid schema version: {version}"
-            );
-            ensure!(
-                version <= SCHEMA_VERSION,
-                "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
-            );
-            if version == 1 {
-                migrate_v1_to_v2(&conn)?;
-            }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow!(
+                        "database path {} already exists; --init-db and --import-vault require a new path",
+                        path.display()
+                    )
+                } else {
+                    anyhow!("cannot create database {}: {err}", path.display())
+                }
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        drop(file);
 
-        let salt = meta_get(&conn, "kdf_salt")?
-            .context("database is incomplete or corrupted: missing kdf_salt")?;
-        let wrapped = meta_get(&conn, "wrapped_dek")?
-            .context("database is incomplete or corrupted: missing wrapped_dek")?;
-        ensure!(
-            salt.len() == SALT_LEN,
-            "database has an invalid key derivation salt"
-        );
-
-        let mut kek = crypto::derive_key(master_key, &salt, &KdfParams::DEFAULT)?;
-        let dek_bytes = crypto::open(&kek, &wrapped, b"akc:dek:v1")
-            .map_err(|_| anyhow::anyhow!("wrong master key or corrupted database"))?;
-        zeroize::Zeroize::zeroize(&mut kek);
-        ensure!(
-            dek_bytes.len() == DEK_LEN,
-            "database data key has an invalid length"
-        );
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .with_context(|| format!("cannot open database {}", path.display()))?;
+        configure(&conn, path)?;
+        conn.execute_batch(
+            "CREATE TABLE meta (
+                 key TEXT PRIMARY KEY,
+                 value BLOB NOT NULL
+             );
+             CREATE TABLE secrets (
+                 name_id BLOB PRIMARY KEY,
+                 name_ct BLOB NOT NULL,
+                 value_ct BLOB NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 revision INTEGER NOT NULL
+             );",
+        )?;
+        let mut salt = vec![0u8; SALT_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
         let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-        dek.copy_from_slice(&dek_bytes);
-
-        let mut hasher = Sha256::new();
-        hasher.update(*dek);
-        hasher.update(b"akc:name-key:v1");
-        let digest = hasher.finalize();
-        let mut name_key = Zeroizing::new([0u8; 32]);
-        name_key.copy_from_slice(&digest);
+        rand::rngs::OsRng.fill_bytes(&mut *dek);
+        let mut kek = crypto::derive_key(master_key, &salt, &KdfParams::DEFAULT)?;
+        let wrapped = crypto::seal(&kek, &*dek, b"akc:dek:v1")?;
+        zeroize::Zeroize::zeroize(&mut kek);
+        let tx = conn.unchecked_transaction()?;
+        meta_set(&tx, "kdf_salt", &salt)?;
+        meta_set(&tx, "wrapped_dek", &wrapped)?;
+        meta_set(&tx, "schema_version", &SCHEMA_VERSION.to_le_bytes())?;
+        meta_set(&tx, "revision", &0i64.to_le_bytes())?;
+        tx.commit()?;
+        let name_key = derive_name_key(&dek);
 
         Ok(Db {
             conn,
@@ -178,32 +224,38 @@ impl Db {
 
     pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
         validate_name(name)?;
+        let name_id = self.name_id(name);
         let tx = self.conn.transaction()?;
+        let existed = secret_exists(&tx, &name_id)?;
         write_secret(&tx, &self.dek, &self.name_key, name, value)?;
         tx.commit()?;
-        self.checkpoint()?;
+        // Replacing a value must purge the old ciphertext; fresh inserts can
+        // stay in the WAL without stalling every write on a full checkpoint.
+        if existed {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
     pub fn delete_many(&mut self, names: &[String]) -> Result<()> {
         ensure!(!names.is_empty(), "no secret name given");
+        let mut deduped = Vec::with_capacity(names.len());
+        let mut seen = HashSet::new();
         for name in names {
+            if seen.insert(name.as_str()) {
+                deduped.push(name);
+            }
+        }
+        for name in &deduped {
             validate_name(name)?;
         }
-        let targets: Vec<(String, [u8; 32])> = names
+        let targets: Vec<(String, [u8; 32])> = deduped
             .iter()
-            .map(|name| (name.clone(), self.name_id(name)))
+            .map(|name| ((*name).clone(), self.name_id(name)))
             .collect();
         let tx = self.conn.transaction()?;
         for (name, name_id) in targets {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM secrets WHERE name_id = ?1",
-                    params![&name_id[..]],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
+            if !secret_exists(&tx, &name_id)? {
                 return Err(anyhow::Error::new(KeyNotFound(name)));
             }
             tx.execute(
@@ -235,7 +287,9 @@ impl Db {
     }
 
     /// Return every secret as decrypted `(name, value)` pairs, sorted by name.
+    /// One read transaction gives a consistent snapshot against concurrent writers.
     pub fn export_entries(&self) -> Result<Vec<(String, String)>> {
+        let tx = self.conn.unchecked_transaction()?;
         let names = self.list_names()?;
         let mut entries = Vec::with_capacity(names.len());
         for name in names {
@@ -244,6 +298,7 @@ impl Db {
                 .with_context(|| format!("secret disappeared during export: {name}"))?;
             entries.push((name, value));
         }
+        tx.commit()?;
         Ok(entries)
     }
 
@@ -308,6 +363,63 @@ impl Db {
         let plaintext = crypto::open(&self.dek, value_ct, &value_aad(name_id))?;
         String::from_utf8(plaintext).context("stored secret value is not valid UTF-8")
     }
+}
+
+fn configure(conn: &Connection, path: &Path) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA secure_delete=ON;",
+    )?;
+    harden_db_permissions(path);
+    Ok(())
+}
+
+fn load_key(conn: &Connection, master_key: &str) -> Result<LoadedKey> {
+    let salt = meta_get(conn, "kdf_salt")?
+        .context("database is incomplete or corrupted: missing kdf_salt")?;
+    let wrapped = meta_get(conn, "wrapped_dek")?
+        .context("database is incomplete or corrupted: missing wrapped_dek")?;
+    ensure!(
+        salt.len() == SALT_LEN,
+        "database has an invalid key derivation salt"
+    );
+
+    let mut kek = crypto::derive_key(master_key, &salt, &KdfParams::DEFAULT)?;
+    let dek_bytes = crypto::open(&kek, &wrapped, b"akc:dek:v1")
+        .map_err(|_| anyhow!("wrong master key or corrupted database"))?;
+    zeroize::Zeroize::zeroize(&mut kek);
+    ensure!(
+        dek_bytes.len() == DEK_LEN,
+        "database data key has an invalid length"
+    );
+    let mut dek = Zeroizing::new([0u8; DEK_LEN]);
+    dek.copy_from_slice(&dek_bytes);
+    let name_key = derive_name_key(&dek);
+    Ok((dek, name_key))
+}
+
+fn derive_name_key(dek: &[u8; DEK_LEN]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(dek);
+    hasher.update(b"akc:name-key:v1");
+    let digest = hasher.finalize();
+    let mut name_key = Zeroizing::new([0u8; 32]);
+    name_key.copy_from_slice(&digest);
+    name_key
+}
+
+fn secret_exists(conn: &Connection, name_id: &[u8; 32]) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM secrets WHERE name_id = ?1",
+            params![&name_id[..]],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -520,7 +632,7 @@ mod tests {
     #[test]
     fn set_get_list_delete_roundtrip() {
         let path = temp_path("crud");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("alpha", "one").unwrap();
         db.set("zeta", "two").unwrap();
         db.set("alpha", "updated").unwrap();
@@ -537,7 +649,7 @@ mod tests {
     #[test]
     fn database_is_encrypted_at_rest() {
         let path = temp_path("encrypted");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("SUPER_NAME", "SUPER_SECRET_VALUE").unwrap();
         db.delete_many(&["SUPER_NAME".to_string()]).unwrap();
         drop(db);
@@ -558,7 +670,7 @@ mod tests {
     #[test]
     fn delete_removes_ciphertext_not_keeps_history() {
         let path = temp_path("erase");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("a", "old-value").unwrap();
         db.delete_many(&["a".to_string()]).unwrap();
         let count: i64 = db
@@ -574,7 +686,7 @@ mod tests {
     #[test]
     fn wrong_master_key_is_rejected() {
         let path = temp_path("wrongkey");
-        let mut db = Db::open(&path, "right").unwrap();
+        let mut db = Db::create(&path, "right").unwrap();
         db.set("a", "b").unwrap();
         drop(db);
         let err = Db::open(&path, "wrong").err().unwrap().to_string();
@@ -585,7 +697,7 @@ mod tests {
     #[test]
     fn delete_of_a_missing_name_removes_nothing() {
         let path = temp_path("atomic-delete");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("keep", "me").unwrap();
         let err = db
             .delete_many(&["keep".to_string(), "absent".to_string()])
@@ -601,7 +713,7 @@ mod tests {
             assert!(validate_name(name).is_err(), "{name:?} should be rejected");
         }
         let path = temp_path("invalid-name");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         assert!(db.set("..", "x").is_err());
         assert!(db.delete_many(&[".".to_string()]).is_err());
         cleanup(&path);
@@ -610,7 +722,7 @@ mod tests {
     #[test]
     fn database_without_key_metadata_fails_closed() {
         let path = temp_path("incomplete");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("a", "b").unwrap();
         db.conn
             .execute("DELETE FROM meta WHERE key = 'kdf_salt'", [])
@@ -624,7 +736,7 @@ mod tests {
     #[test]
     fn ping_detects_missing_schema_tables() {
         let path = temp_path("ping-damage");
-        let db = Db::open(&path, "master-pass").unwrap();
+        let db = Db::create(&path, "master-pass").unwrap();
         db.ping().unwrap();
         db.conn.execute_batch("DROP TABLE secrets;").unwrap();
         assert!(db.ping().is_err());
@@ -635,7 +747,7 @@ mod tests {
     #[test]
     fn newer_schema_is_rejected() {
         let path = temp_path("future-schema");
-        let db = Db::open(&path, "master-pass").unwrap();
+        let db = Db::create(&path, "master-pass").unwrap();
         meta_set(&db.conn, "schema_version", &999i64.to_le_bytes()).unwrap();
         drop(db);
         let err = Db::open(&path, "master-pass").err().unwrap().to_string();
@@ -646,7 +758,7 @@ mod tests {
     #[test]
     fn v1_database_is_migrated_and_history_removed() {
         let path = temp_path("migrate-v1");
-        let mut db = Db::open(&path, "master-pass").unwrap();
+        let mut db = Db::create(&path, "master-pass").unwrap();
         db.set("a", "1").unwrap();
         // Simulate the old v1 schema and its history table.
         db.conn
@@ -680,7 +792,7 @@ mod tests {
     #[test]
     fn rekey_rewraps_without_losing_secrets() {
         let path = temp_path("rekey");
-        let mut db = Db::open(&path, "old-master").unwrap();
+        let mut db = Db::create(&path, "old-master").unwrap();
         db.set("a", "value").unwrap();
         db.rekey("new-master").unwrap();
         drop(db);
@@ -710,7 +822,7 @@ mod tests {
 
         let entries = read_legacy_vault(&vault, &key).unwrap();
         let db_path = dir.join("akc.db");
-        let mut db = Db::open(&db_path, "new-master").unwrap();
+        let mut db = Db::create(&db_path, "new-master").unwrap();
         let count = db.import_secrets(&entries).unwrap();
         assert_eq!(count, 2);
         assert_eq!(db.get("github").unwrap().as_deref(), Some("token-123"));
@@ -719,5 +831,124 @@ mod tests {
         assert!(err.contains("already contains secrets"), "{err}");
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_refuses_missing_zero_and_uninitialized_files() {
+        let missing = temp_path("missing");
+        let err = Db::open(&missing, "master-pass").err().unwrap().to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(err.contains("--init-db"), "{err}");
+        assert!(!missing.exists(), "open must not create the database");
+
+        let zero = temp_path("zero");
+        std::fs::write(&zero, b"").unwrap();
+        let err = Db::open(&zero, "master-pass").err().unwrap().to_string();
+        assert!(err.contains("empty (0 bytes)"), "{err}");
+        assert_eq!(std::fs::metadata(&zero).unwrap().len(), 0);
+        cleanup(&zero);
+
+        let other = temp_path("unrelated");
+        std::fs::write(&other, b"not a sqlite database").unwrap();
+        assert!(Db::open(&other, "master-pass").is_err());
+        cleanup(&other);
+    }
+
+    #[test]
+    fn create_refuses_existing_path() {
+        let path = temp_path("exists");
+        std::fs::write(&path, b"keep me").unwrap();
+        let err = Db::create(&path, "master-pass").err().unwrap().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn duplicate_delete_names_are_deduplicated() {
+        let path = temp_path("dup-delete");
+        let mut db = Db::create(&path, "master-pass").unwrap();
+        db.set("dup", "value").unwrap();
+        db.delete_many(&["dup".to_string(), "dup".to_string()])
+            .unwrap();
+        assert_eq!(db.get("dup").unwrap(), None);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn v1_migration_verifies_master_key_before_dropping_history() {
+        let path = temp_path("v1-wrong-key");
+        let mut db = Db::create(&path, "right-key").unwrap();
+        db.set("a", "1").unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE secret_history (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name_id BLOB NOT NULL,
+                     name_ct BLOB NOT NULL,
+                     value_ct BLOB NOT NULL,
+                     action TEXT NOT NULL,
+                     changed_at TEXT NOT NULL,
+                     revision INTEGER NOT NULL
+                 );
+                 INSERT INTO secret_history (name_id, name_ct, value_ct, action, changed_at, revision)
+                 VALUES (x'00', x'00', x'00', 'set', 'old', 1);",
+            )
+            .unwrap();
+        meta_set(&db.conn, "schema_version", &1i64.to_le_bytes()).unwrap();
+        drop(db);
+
+        let err = Db::open(&path, "wrong-key").err().unwrap().to_string();
+        assert!(err.contains("wrong master key"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        assert!(table_exists(&conn, "secret_history").unwrap());
+        assert_eq!(meta_i64(&conn, "schema_version").unwrap(), Some(1));
+        drop(conn);
+
+        let db = Db::open(&path, "right-key").unwrap();
+        assert!(!table_exists(&db.conn, "secret_history").unwrap());
+        assert_eq!(
+            meta_i64(&db.conn, "schema_version").unwrap(),
+            Some(SCHEMA_VERSION)
+        );
+        drop(db);
+        cleanup(&path);
+    }
+
+    fn raw_contains(path: &Path, needle: &[u8]) -> bool {
+        for suffix in ["", "-wal", "-shm"] {
+            let bytes = std::fs::read(format!("{}{suffix}", path.display())).unwrap_or_default();
+            if bytes.windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn overwrite_and_delete_purge_old_ciphertext() {
+        let path = temp_path("purge");
+        let mut db = Db::create(&path, "master-pass").unwrap();
+        db.set("a", "old-ciphertext-value").unwrap();
+        let old_ct: Vec<u8> = db
+            .conn
+            .query_row("SELECT value_ct FROM secrets", [], |row| row.get(0))
+            .unwrap();
+        db.set("a", "new-ciphertext-value").unwrap();
+        assert!(
+            !raw_contains(&path, &old_ct),
+            "overwritten ciphertext lingered in db/wal"
+        );
+        let new_ct: Vec<u8> = db
+            .conn
+            .query_row("SELECT value_ct FROM secrets", [], |row| row.get(0))
+            .unwrap();
+        db.delete_many(&["a".to_string()]).unwrap();
+        assert!(
+            !raw_contains(&path, &new_ct),
+            "deleted ciphertext lingered in db/wal"
+        );
+        drop(db);
+        cleanup(&path);
     }
 }

@@ -5,6 +5,54 @@ All notable changes to akc are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.1] - 2026-12-26
+
+Hardening pass from the post-6.0.0 review.
+
+### Added
+
+- **`akc --init-db`**: explicit creation of a new empty database. `--init-db`
+  and `--import-vault` refuse an existing path; `--serve`, `--export-vault`,
+  and `--rekey` only open existing initialized databases. Missing, zero-byte,
+  truncated, or unrelated database files now fail closed instead of silently
+  becoming a fresh empty vault.
+- **Explicit recovery key for `--export-vault`**: `--vault-key-file` is now
+  required and must differ from the master key.
+- **Migration log line**: v1→v2 migration reports how many legacy history rows
+  were removed.
+- **JSON fallbacks**: unknown routes (`404`) and wrong methods (`405`) return
+  `{"error":"..."}`. Usage errors with `--json` are JSON on stderr (still exit 2).
+- **Arm64 Docker smoke test** in CI, alongside amd64.
+
+### Changed
+
+- **Credential layout:** token, CA private key, and server TLS private key now
+  live under `/keys` (`/keys/token`, `/keys/tls/ca.key`, `/keys/tls/key.pem`);
+  `/data` holds only the encrypted DB and public certificates. Upgrade note:
+  move those files from `/data` to `/keys` when upgrading an existing 6.0.0
+  deployment (see README).
+- **Token revocation:** reloading an empty or comment-only token file with
+  `SIGHUP` revokes all clients instead of keeping old tokens. Unreadable token
+  files still keep the previous tokens. Permission warnings now repeat on reload.
+- **Export consistency:** `--export-vault` reads every secret in one read
+  transaction, giving a consistent snapshot against a live server.
+- **Write path:** fresh inserts no longer force a truncating WAL checkpoint;
+  deletes and overwrites still checkpoint to purge replaced ciphertext.
+- **Deletes:** duplicate names in an atomic delete are deduplicated instead of
+  failing the operation.
+- **Errors/key files:** raw binary key files give an actionable UTF-8/hex hint
+  (`openssl rand -hex 32`); README clarifies 64 hex characters.
+- **CLI:** server-side value normalization is authoritative (removed duplicate
+  client normalization); `--rekey` output no longer hardcodes container ownership;
+  `--help` examples include `--json`; `--set` documents quiet success.
+- **Container/dependencies:** removed unused `sqlite` CLI from the runtime image
+  (raw SQLite backups use host `sqlite3`; `--export-vault` is recommended);
+  bumped `reqwest` 0.11 → 0.12.
+- **Docs:** README adds a 60-second local quickstart, updated `/data` vs `/keys`
+  backup/snapshot guidance, total-host-loss restore steps (token/TLS/CA
+  regeneration), and export/rekey/init documentation. Fixed stale test name in
+  `test/README.md`.
+
 ## [6.0.0] - 2026-12-24
 
 akc is now a small client/server secret store: a Rust HTTP service backed by

@@ -1,6 +1,6 @@
 [package]
 name = "akc"
-version = "6.0.0"
+version = "6.0.1"
 edition = "2024"
 description = "Minimal encrypted secret store for AI agents and humans"
 license = "MIT"
@@ -18,7 +18,7 @@ clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
-reqwest = { version = "0.11", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rpassword = "7"
 rusqlite = { version = "0.44", features = ["bundled"] }
 semver = "1.0"

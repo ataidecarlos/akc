@@ -56,6 +56,12 @@ printf 'test-pass-123-456789\n' > "$KEY"
 chmod 600 "$KEY"
 printf 'server_url = http://127.0.0.1:%s\ntoken = %s\n' "$PORT" "$TOKEN" > "$AKC_CONFIG_DIR/config"
 chmod 600 "$AKC_CONFIG_DIR/config"
+printf 'recovery-pass-123-456789\n' > "$WORK/recovery.key"
+printf 'new-master-pass-1234567\n' > "$WORK/new.key"
+chmod 600 "$WORK/recovery.key" "$WORK/new.key"
+if ! "$AKC" --init-db --db "$DB" --key-file "$KEY" >"$WORK/init.log" 2>&1; then
+    echo "FAIL: --init-db failed"; cat "$WORK/init.log"; exit 1
+fi
 SERVER_LOG="$WORK/server.log"
 "$AKC" --serve --db "$DB" --key-file "$KEY" --token "$TOKEN" --listen "127.0.0.1:$PORT" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -98,7 +104,31 @@ for _ in $(seq 1 40); do
 done
 if [[ $EXIT_CODE -ne 0 ]]; then echo "FAIL: server did not start"; cat "$SERVER_LOG"; exit 1; fi
 
+# --- fail-closed database open / explicit init ---
+run_akc --init-db --db "$DB" --key-file "$KEY" --json
+assert_true "init-db refuses an existing database path" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"already exists"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+MISSING_DIR="$WORK/missing-db"
+mkdir -p "$MISSING_DIR"
+run_akc --serve --db "$MISSING_DIR/serve.db" --key-file "$KEY" --token "$TOKEN" --listen "127.0.0.1:$PORT"
+assert_true "serve refuses a missing database and does not create it" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"--init-db"* && ! -e "$MISSING_DIR/serve.db" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+: > "$MISSING_DIR/zero.db"
+run_akc --serve --db "$MISSING_DIR/zero.db" --key-file "$KEY" --token "$TOKEN" --listen "127.0.0.1:$PORT"
+assert_true "serve refuses a zero-byte database" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"empty (0 bytes)"* && "$(stat -c %s "$MISSING_DIR/zero.db" 2>/dev/null || stat -f %z "$MISSING_DIR/zero.db")" == "0" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --export-vault "$MISSING_DIR/typo.akc" --db "$MISSING_DIR/typo.db" --key-file "$KEY" --vault-key-file "$WORK/recovery.key" --json
+assert_true "export refuses a mistyped database path and does not create it" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"does not exist"* && ! -e "$MISSING_DIR/typo.db" && ! -e "$MISSING_DIR/typo.akc" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --rekey --db "$MISSING_DIR/typo2.db" --key-file "$KEY" --new-key-file "$WORK/new.key" --json
+assert_true "rekey refuses a missing database and does not create it" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"does not exist"* && ! -e "$MISSING_DIR/typo2.db" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --export-vault "$MISSING_DIR/no-recovery.akc" --db "$DB" --key-file "$KEY" --json
+assert_true "export requires an explicit recovery key" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"--vault-key-file"* && ! -e "$MISSING_DIR/no-recovery.akc" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+
 # --- status / json shapes ---
+run_akc --status
 assert_true "status reports the server and client version" \
     "$([[ "$AKC_OUTPUT" == *"status    ok"* && "$AKC_OUTPUT" == *"version   6."* && "$AKC_OUTPUT" == *"client    6."* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc --status --json
@@ -121,6 +151,12 @@ if command -v curl >/dev/null 2>&1; then
     probe=$(http_probe -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/plain' --data 'x' "http://127.0.0.1:$PORT/v1/secrets/wrongtype")
     assert_true "wrong content type returns JSON error" \
         "$([[ "$probe" == 415\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+    probe=$(http_probe "http://127.0.0.1:$PORT/v1/nope")
+    assert_true "unknown route returns a JSON 404" \
+        "$([[ "$probe" == 404\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
+    probe=$(http_probe -X DELETE "http://127.0.0.1:$PORT/v1/status")
+    assert_true "wrong method returns a JSON 405" \
+        "$([[ "$probe" == 405\|* && "$probe" == *'"error"'* ]] && echo 0 || echo 1)" "$probe"
 fi
 
 # --- set / get ---
@@ -204,6 +240,12 @@ assert_true "delete of a missing name removes nothing" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc alpha
 assert_true "failed delete left the existing key alone" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc_set DUP "dup-value"
+run_akc DUP DUP --delete --yes --json
+assert_true "duplicate delete names are deduplicated" \
+    "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc DUP
+assert_true "duplicate delete removed the key" "$([[ $EXIT_CODE -ne 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc zeta --delete --yes
 assert_true "delete removes a key" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc zeta
@@ -267,6 +309,7 @@ if command -v openssl >/dev/null 2>&1; then
     openssl req -newkey rsa:2048 -nodes -keyout "$TLS_DIR/tls/key.pem" -out "$TLS_DIR/tls/req.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
     printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$TLS_DIR/tls/ext.cnf"
     openssl x509 -req -in "$TLS_DIR/tls/req.csr" -CA "$TLS_DIR/tls/ca.pem" -CAkey "$TLS_DIR/tls/ca.key" -CAcreateserial -out "$TLS_DIR/tls/cert.pem" -days 30 -extfile "$TLS_DIR/tls/ext.cnf" >/dev/null 2>&1
+    "$AKC" --init-db --db "$TLS_DIR/akc.db" --key-file "$TLS_DIR/master.key" >/dev/null 2>&1
     TLS_PORT=$((PORT + 1000))
     "$AKC" --serve --db "$TLS_DIR/akc.db" --key-file "$TLS_DIR/master.key" --token "tls-token-0123456789abcdef" --listen "127.0.0.1:$TLS_PORT" --tls-cert "$TLS_DIR/tls/cert.pem" --tls-key "$TLS_DIR/tls/key.pem" >"$TLS_DIR/server.log" 2>&1 &
     TLS_PID=$!
@@ -296,6 +339,7 @@ mkdir -p "$TOK_DIR/cfg-a" "$TOK_DIR/cfg-b"
 printf 'alpha-token-0123456789\n' > "$TOK_DIR/tokens"
 chmod 600 "$TOK_DIR/tokens"
 printf 'tok-master-pass-123456\n' > "$TOK_DIR/master.key"
+"$AKC" --init-db --db "$TOK_DIR/akc.db" --key-file "$TOK_DIR/master.key" >/dev/null 2>&1
 TOK_PORT=$((PORT + 1500))
 "$AKC" --serve --db "$TOK_DIR/akc.db" --key-file "$TOK_DIR/master.key" --token-file "$TOK_DIR/tokens" --listen "127.0.0.1:$TOK_PORT" >"$TOK_DIR/server.log" 2>&1 &
 TOK_PID=$!
@@ -318,9 +362,50 @@ if [[ $TOK_READY -eq 1 ]]; then
     B_CODE=$?
     assert_true "SIGHUP reload revokes removed token and accepts new token" \
         "$([[ $A_CODE -ne 0 && $B_CODE -eq 0 ]] && echo 0 || echo 1)" "a=$A_CODE b=$B_CODE"
+    chmod 644 "$TOK_DIR/tokens"
+    printf '# no tokens: revoke all\n' > "$TOK_DIR/tokens"
+    kill -HUP "$TOK_PID"
+    sleep 1
+    AKC_CONFIG_DIR="$TOK_DIR/cfg-b" "$AKC" --status >/dev/null 2>&1
+    B_CODE=$?
+    assert_true "SIGHUP with an empty token file revokes all clients" \
+        "$([[ $B_CODE -ne 0 ]] && echo 0 || echo 1)" "b=$B_CODE"
+    assert_true "token reload warns about permissive file mode" \
+        "$(grep -q 'readable by other users' "$TOK_DIR/server.log" && echo 0 || echo 1)" "$(cat "$TOK_DIR/server.log")"
 fi
 kill "$TOK_PID" 2>/dev/null || true
 wait "$TOK_PID" 2>/dev/null || true
+
+# --- admin commands: live export, import, rekey ---
+ADMIN_DIR="$WORK/admin"
+mkdir -p "$ADMIN_DIR"
+printf 'import-master-1234567890\n' > "$ADMIN_DIR/import.key"
+printf 'rekey-master-1234567890\n' > "$ADMIN_DIR/rekey.key"
+chmod 600 "$ADMIN_DIR/import.key" "$ADMIN_DIR/rekey.key"
+run_akc --export-vault "$ADMIN_DIR/live.akc" --db "$DB" --key-file "$KEY" --vault-key-file "$WORK/recovery.key" --json
+assert_true "export-vault works against a live server" \
+    "$([[ $EXIT_CODE -eq 0 && -s "$ADMIN_DIR/live.akc" && "$AKC_OUTPUT" == *'"exported"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --import-vault "$ADMIN_DIR/live.akc" --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/import.key" --vault-key-file "$WORK/recovery.key" --json
+assert_true "import-vault restores the export into a fresh database" \
+    "$([[ $EXIT_CODE -eq 0 && -s "$ADMIN_DIR/imported.db" && "$AKC_OUTPUT" == *'"imported"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --import-vault "$ADMIN_DIR/live.akc" --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/import.key" --vault-key-file "$WORK/recovery.key" --json
+assert_true "import-vault refuses an existing database path" \
+    "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"already exists"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+run_akc --rekey --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/import.key" --new-key-file "$ADMIN_DIR/rekey.key"
+assert_true "rekey output is generic and does not mention container ownership" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *"mode 600"* && "$AKC_OUTPUT" != *"99:100"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+ADMIN_PORT=$((PORT + 1700))
+"$AKC" --serve --db "$ADMIN_DIR/imported.db" --key-file "$ADMIN_DIR/rekey.key" --token "$TOKEN" --listen "127.0.0.1:$ADMIN_PORT" >"$ADMIN_DIR/server.log" 2>&1 &
+ADMIN_PID=$!
+ADMIN_GET=""
+for _ in $(seq 1 20); do
+    if ADMIN_GET=$("$AKC" --server "http://127.0.0.1:$ADMIN_PORT" alpha 2>/dev/null); then break; fi
+    sleep 1
+done
+kill "$ADMIN_PID" 2>/dev/null || true
+wait "$ADMIN_PID" 2>/dev/null || true
+assert_true "rekeyed imported vault serves the exported secret" \
+    "$([[ "$ADMIN_GET" == "updated-value" ]] && echo 0 || echo 1)" "$ADMIN_GET $(cat "$ADMIN_DIR/server.log" 2>/dev/null)"
 
 # --- data at rest is encrypted ---
 assert_true "database exists" "$([[ -f "$DB" ]] && echo 0 || echo 1)" "no $DB"

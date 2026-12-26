@@ -37,9 +37,9 @@ fn usage<T>(message: impl Into<String>) -> Result<T> {
     version,
     about = "Minimal encrypted secret store for AI agents",
     long_about = "akc is a tiny secret store for agents and humans.\n\nIt talks to an akc server over HTTPS. Once the config is written, agents only need `akc NAME`, `akc NAME --set` with stdin, `akc --list`, and `akc NAME --delete --yes`.",
-    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                       print one secret\n  printf '%s' \"$VALUE\" | akc NAME --set    store a value from stdin (agent path)\n  akc --list                               list secret names\n  akc OLD_KEY --delete --yes               delete without prompting\n  akc --status                             show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows;\n        AKC_CONFIG_DIR relocates the directory):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
+    after_help = "EXAMPLES:\n  akc OPENAI_API_KEY                       print one secret\n  akc --json OPENAI_API_KEY                print {\"NAME\":\"value\"}\n  printf '%s' \"$VALUE\" | akc NAME --set    store a value from stdin (agent path)\n  akc --list --json                        list secret names as JSON\n  akc OLD_KEY --delete --yes               delete without prompting\n  akc --status                             show server status\n\nCONFIG (~/.config/akc/config, or %APPDATA%\\akc\\config on Windows;\n        AKC_CONFIG_DIR relocates the directory):\n  server_url = https://akc.example:8787\n  token = <service token>\n  ca_cert = /path/to/ca.pem",
     group(ArgGroup::new("command").args([
-        "serve", "update", "status", "set", "delete", "list", "import_vault", "export_vault", "rekey"
+        "serve", "init_db", "update", "status", "set", "delete", "list", "import_vault", "export_vault", "rekey"
     ]))
 )]
 struct Cli {
@@ -81,6 +81,7 @@ struct Cli {
 
     /// Store NAME, overwriting it if present; reads the value from stdin
     /// (hidden prompt on a terminal). Stdin must be closed when piped.
+    /// Silent on success in text mode; use --json for confirmation.
     #[arg(long, help_heading = "Client")]
     set: bool,
 
@@ -114,6 +115,10 @@ struct Cli {
     /// Run the akc server (usually inside the container)
     #[arg(long, help_heading = "Server / database")]
     serve: bool,
+
+    /// Create a new empty database (fails if the path exists), then exit
+    #[arg(long, help_heading = "Server / database")]
+    init_db: bool,
 
     /// SQLite database path for server/admin commands
     #[arg(long, value_name = "PATH", help_heading = "Server / database")]
@@ -185,11 +190,16 @@ struct Cli {
 }
 
 fn main() {
+    let wants_json = std::env::args().any(|arg| arg == "--json");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             let code = err.exit_code();
-            let _ = err.print();
+            if code != 0 && wants_json {
+                eprintln!("{}", json!({ "error": err.to_string().trim() }));
+            } else {
+                let _ = err.print();
+            }
             std::process::exit(code);
         }
     };
@@ -220,6 +230,30 @@ fn print_error(err: &anyhow::Error, json: bool) {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if cli.init_db {
+        if !cli.names.is_empty() {
+            return usage("--init-db does not take secret names");
+        }
+        let db = cli.db.clone().context("--init-db requires --db PATH")?;
+        let key_file = cli
+            .key_file
+            .clone()
+            .context("--init-db requires --key-file PATH (the database master key)")?;
+        server::init_db(&db, &key_file)?;
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "ok",
+                    "database": db.display().to_string()
+                }))?
+            );
+        } else {
+            println!("Initialized empty vault at {}", db.display());
+        }
+        return Ok(());
+    }
+
     if let Some(vault) = cli.import_vault.as_deref() {
         if !cli.names.is_empty() {
             return usage("--import-vault does not take secret names");
@@ -260,7 +294,9 @@ fn run(cli: Cli) -> Result<()> {
             .key_file
             .clone()
             .context("--export-vault requires --key-file PATH (the database master key)")?;
-        let recovery_key_file = cli.vault_key_file.as_deref().unwrap_or(&key_file);
+        let recovery_key_file = cli.vault_key_file.as_deref().context(
+            "--export-vault requires --vault-key-file PATH (a separate recovery key, e.g. `openssl rand -hex 32 > recovery.key`)",
+        )?;
         let count = server::export_vault(&db, &key_file, recovery_key_file, export)?;
         if cli.json {
             println!(
@@ -304,7 +340,7 @@ fn run(cli: Cli) -> Result<()> {
             );
         } else {
             println!(
-                "Re-keyed {}. Replace {} with {} (chown 99:100, chmod 600 in the container) and restart the server.",
+                "Re-keyed {}. Replace {} with {} (mode 600, readable by the server user) and restart the server.",
                 db.display(),
                 old_key_file.display(),
                 new_key_file.display()
@@ -365,8 +401,7 @@ fn run(cli: Cli) -> Result<()> {
         };
         db::validate_name(name)?;
         let raw = read_value()?;
-        let value = normalize_value(&raw)?;
-        return client::set(&endpoint, name, &value, cli.json);
+        return client::set(&endpoint, name, &raw, cli.json);
     }
     if cli.delete {
         if cli.names.is_empty() {
@@ -409,15 +444,6 @@ fn resolve_server_tokens(cli: &Cli) -> Result<(Vec<String>, Option<PathBuf>)> {
     Ok((vec![token.to_string()], None))
 }
 
-fn normalize_value(raw: &str) -> Result<String> {
-    let value = raw.trim();
-    ensure!(
-        !value.is_empty(),
-        "value must not be empty: surrounding whitespace is removed, so a blank value is not allowed"
-    );
-    Ok(value.to_string())
-}
-
 fn read_value() -> Result<String> {
     if std::io::stdin().is_terminal() {
         return rpassword::prompt_password("Value: ").context("failed to read the value");
@@ -445,23 +471,6 @@ fn confirm_delete(names: &[String]) -> Result<bool> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-
-    #[test]
-    fn normalize_value_strips_padding() {
-        assert_eq!(normalize_value("v").unwrap(), "v");
-        assert_eq!(normalize_value("  v  ").unwrap(), "v");
-        assert_eq!(normalize_value("\t v \n").unwrap(), "v");
-        assert_eq!(normalize_value("  spaced out  ").unwrap(), "spaced out");
-        assert!(normalize_value("   ").is_err());
-        assert!(normalize_value("").is_err());
-    }
-
-    #[test]
-    fn empty_value_error_explains_the_rule() {
-        let err = normalize_value("   ").unwrap_err().to_string();
-        assert!(err.contains("must not be empty"), "{err}");
-        assert!(err.contains("whitespace is removed"), "{err}");
-    }
 
     #[test]
     fn cli_definition_is_valid() {

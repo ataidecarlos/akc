@@ -211,8 +211,17 @@ fn expand(value: &str) -> PathBuf {
 /// Read a key file. Only its trailing newline is stripped; spaces are legitimate
 /// key material and must survive.
 pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read key file {}", path.display()))?;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "key file {} is not UTF-8 text; use a text key such as `openssl rand -hex 32 > {}` (64 hex characters)",
+            path.display(),
+            path.display()
+        ),
+        Err(err) => {
+            return Err(err).with_context(|| format!("cannot read key file {}", path.display()));
+        }
+    };
     #[cfg(unix)]
     warn_if_others_can_read(path, "key file");
     let key = raw.strip_suffix('\n').unwrap_or(&raw);
@@ -220,7 +229,7 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>> {
     ensure!(!key.is_empty(), "key file {} is empty", path.display());
     if key.len() < 16 {
         eprintln!(
-            "warning: key file {} is short ({} characters); use at least 32 random bytes",
+            "warning: key file {} is short ({} characters); use a text key of at least 32 random bytes (e.g. `openssl rand -hex 32`)",
             path.display(),
             key.len()
         );
@@ -420,6 +429,18 @@ mod tests {
         let path = dir.join("key");
         std::fs::write(&path, "\n").unwrap();
         assert!(read_key_file(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_binary_key_file_explains_the_expected_text_format() {
+        let dir = unique_dir("key-binary");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        std::fs::write(&path, [0xffu8, 0xfe, 0x80]).unwrap();
+        let err = read_key_file(&path).unwrap_err().to_string();
+        assert!(err.contains("not UTF-8 text"), "{err}");
+        assert!(err.contains("openssl rand -hex 32"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

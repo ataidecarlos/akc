@@ -74,6 +74,8 @@ Set-Content -LiteralPath (Join-Path $cfgDir "config") -Value @(
     "token = $token"
 )
 $serverLog = Join-Path $work "server.log"
+$init = Invoke-Akc @("--init-db", "--db", $db, "--key-file", $key)
+if ($init.ExitCode -ne 0) { Write-Host "FAIL: --init-db: $($init.Output)"; exit 1 }
 $server = Start-Process -FilePath $exe -ArgumentList @(
     "--serve", "--db", $db, "--key-file", $key, "--token", $token, "--listen", "127.0.0.1:$port"
 ) -PassThru -WindowStyle Hidden -RedirectStandardError $serverLog -RedirectStandardOutput "$work\server.out"
@@ -156,6 +158,11 @@ try {
     Assert-True "delete of a missing name removes nothing" ($r.ExitCode -ne 0 -and $r.Output -match "secret not found") $r.Output
     $r = Invoke-Akc @("alpha")
     Assert-True "failed delete left the existing key alone" ($r.ExitCode -eq 0) $r.Output
+    $r = Invoke-Akc @("DUP", "--set") -Stdin "dup-value"
+    $r = Invoke-Akc @("DUP", "DUP", "--delete", "--yes", "--json")
+    Assert-True "duplicate delete names are deduplicated" ($r.ExitCode -eq 0) $r.Output
+    $r = Invoke-Akc @("DUP")
+    Assert-True "duplicate delete removed the key" ($r.ExitCode -ne 0) $r.Output
     $r = Invoke-Akc @("zeta", "--delete", "--yes")
     Assert-True "delete removes a key" ($r.ExitCode -eq 0) $r.Output
     $r = Invoke-Akc @("zeta")
@@ -194,6 +201,12 @@ try {
     Assert-True "unreachable server gives an actionable error" ($r.ExitCode -ne 0 -and $r.Output -match "cannot reach akc server") $r.Output
     $r = Invoke-Akc @("--server", "http://192.168.1.50:8787", "--status")
     Assert-True "plain HTTP to non-loopback is refused" ($r.ExitCode -ne 0 -and $r.Output -match "refusing plaintext HTTP") $r.Output
+
+    $r = Invoke-Akc @("--init-db", "--db", $db, "--key-file", $key)
+    Assert-True "init-db refuses an existing database path" ($r.ExitCode -ne 0 -and $r.Output -match "already exists") $r.Output
+    $missingDb = Join-Path $work "missing.db"
+    $r = Invoke-Akc @("--serve", "--db", $missingDb, "--key-file", $key, "--token", $token, "--listen", "127.0.0.1:$port")
+    Assert-True "serve refuses a missing database and does not create it" ($r.ExitCode -ne 0 -and $r.Output -match "--init-db" -and -not (Test-Path -LiteralPath $missingDb)) $r.Output
 
     Assert-True "database exists" (Test-Path -LiteralPath $db) "no $db"
     $stream = [System.IO.File]::Open($db, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)

@@ -49,32 +49,48 @@ jobs:
         run: ./test/test.ps1
 
   docker:
-    name: docker build + smoke
+    name: docker build + smoke (${{ matrix.platform }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
     steps:
       - uses: actions/checkout@v4
 
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
       - name: Build image
-        run: docker build -t akc:ci .
+        run: docker buildx build --platform ${{ matrix.platform }} -t akc:ci --load .
 
       - name: Smoke test container
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/akc-ci"
-          mkdir -p "$D/tls"
-          printf 'synthetic-master-key\n' > "$D/master.key"
-          printf 'synthetic-token-0123456789\n' > "$D/token"
-          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/tls/ca.key" -out "$D/tls/ca.pem" -days 1 -subj '/CN=akc ci CA' >/dev/null 2>&1
-          openssl req -newkey rsa:2048 -nodes -keyout "$D/tls/key.pem" -out "$D/tls/req.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
-          printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$D/tls/ext.cnf"
-          openssl x509 -req -in "$D/tls/req.csr" -CA "$D/tls/ca.pem" -CAkey "$D/tls/ca.key" -CAcreateserial -out "$D/tls/cert.pem" -days 1 -extfile "$D/tls/ext.cnf" >/dev/null 2>&1
-          chmod 777 "$D"
-          chmod 644 "$D/master.key" "$D/token" "$D/tls/cert.pem" "$D/tls/key.pem"
-          mkdir -p "$D/keys" && cp "$D/master.key" "$D/keys/master.key" && chmod 644 "$D/keys/master.key"
-          docker run -d --name akc-ci -p 127.0.0.1:18799:8787 -v "$D:/data" -v "$D/keys:/keys" akc:ci
-          for i in $(seq 1 30); do
-            if curl -sf --cacert "$D/tls/ca.pem" https://127.0.0.1:18799/v1/healthz >/dev/null; then break; fi
+          rm -rf "$D"
+          mkdir -p "$D/data/tls" "$D/keys/tls"
+          printf 'synthetic-master-key\n' > "$D/keys/master.key"
+          printf 'synthetic-token-0123456789\n' > "$D/keys/token"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/keys/tls/ca.key" -out "$D/data/tls/ca.pem" -days 1 -subj '/CN=akc ci CA' >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -keyout "$D/keys/tls/key.pem" -out "$D/keys/tls/req.csr" -subj '/CN=127.0.0.1' >/dev/null 2>&1
+          printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$D/keys/tls/ext.cnf"
+          openssl x509 -req -in "$D/keys/tls/req.csr" -CA "$D/data/tls/ca.pem" -CAkey "$D/keys/tls/ca.key" -CAcreateserial -out "$D/data/tls/cert.pem" -days 1 -extfile "$D/keys/tls/ext.cnf" >/dev/null 2>&1
+          rm -f "$D/keys/tls/req.csr" "$D/keys/tls/ext.cnf" "$D/data/tls/ca.srl"
+          sudo chown -R 99:100 "$D/data" "$D/keys"
+          chmod 600 "$D/keys/master.key" "$D/keys/token" "$D/keys/tls/key.pem" "$D/keys/tls/ca.key"
+          chmod 644 "$D/data/tls/cert.pem" "$D/data/tls/ca.pem"
+          docker run --rm --platform ${{ matrix.platform }} -v "$D/data:/data" -v "$D/keys:/keys" akc:ci \
+            --init-db --db /data/akc.db --key-file /keys/master.key
+          docker run -d --name akc-ci --platform ${{ matrix.platform }} \
+            -p 127.0.0.1:18799:8787 -v "$D/data:/data" -v "$D/keys:/keys" akc:ci
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -sf --cacert "$D/data/tls/ca.pem" https://127.0.0.1:18799/v1/healthz >/dev/null; then ready=1; break; fi
             sleep 1
           done
-          curl -sf --cacert "$D/tls/ca.pem" https://127.0.0.1:18799/v1/healthz
+          if [ "$ready" -ne 1 ]; then docker logs akc-ci || true; docker rm -f akc-ci; exit 1; fi
+          curl -sf --cacert "$D/data/tls/ca.pem" -H "Authorization: Bearer synthetic-token-0123456789" \
+            https://127.0.0.1:18799/v1/status
           docker rm -f akc-ci

@@ -17,9 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::config::read_key_file;
-use crate::crypto::{self, KdfParams};
-use crate::db::{Db, KeyNotFound};
+use crate::legacy::config::read_key_file;
+use crate::legacy::crypto::{self, KdfParams};
+use crate::legacy::db::{Db, KeyNotFound};
 
 pub struct ServerArgs {
     pub db: PathBuf,
@@ -121,7 +121,7 @@ async fn serve_async(args: ServerArgs) -> Result<()> {
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             #[cfg(unix)]
-            crate::config::warn_if_others_can_read(key, "TLS private key");
+            crate::legacy::config::warn_if_others_can_read(key, "TLS private key");
             Some(
                 RustlsConfig::from_pem_file(cert, key)
                     .await
@@ -214,10 +214,10 @@ fn spawn_token_reload(state: AppState, token_file: Option<PathBuf>) {
             while signal.recv().await.is_some() {
                 match std::fs::read_to_string(&path) {
                     Ok(raw) => {
-                        crate::config::warn_if_others_can_read(&path, "token file");
+                        crate::legacy::config::warn_if_others_can_read(&path, "token file");
                         let tokens = parse_token_lines(&raw);
                         for token in &tokens {
-                            crate::config::warn_short_token(
+                            crate::legacy::config::warn_short_token(
                                 token,
                                 &format!("token file {}", path.display()),
                             );
@@ -268,9 +268,9 @@ pub fn import_vault(
     vault_path: &Path,
 ) -> Result<usize> {
     let new_master = read_key_file(new_key_file)?;
-    let entries = crate::db::read_legacy_vault(vault_path, vault_key_file)?;
+    let entries = crate::legacy::db::read_legacy_vault(vault_path, vault_key_file)?;
     for (name, _) in &entries {
-        crate::db::validate_name(name)?;
+        crate::legacy::db::validate_name(name)?;
     }
     let mut db = Db::create(db_path, &new_master)
         .with_context(|| format!("cannot create database {}", db_path.display()))?;
@@ -434,7 +434,7 @@ fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("cannot open database lock {}", path.display()))?;
-    crate::db::align_owner_with_db(db_path, &path);
+    crate::legacy::db::align_owner_with_db(db_path, &path);
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => bail!(
@@ -553,7 +553,7 @@ async fn get_secret(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::db::validate_name(&name)
+    crate::legacy::db::validate_name(&name)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
     let value = {
         let db = state.db.lock().map_err(|_| {
@@ -575,7 +575,7 @@ async fn set_secret(
     AxumPath(name): AxumPath<String>,
     ApiJson(body): ApiJson<SetRequest>,
 ) -> Result<StatusCode, ApiError> {
-    crate::db::validate_name(&name)
+    crate::legacy::db::validate_name(&name)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
     if body.value.is_empty() {
         return Err(ApiError::new(
@@ -680,7 +680,7 @@ mod export_tests {
         let export = dir.join("backup.akc");
         let count = export_vault(&db_path, &key, &recovery, &export).unwrap();
         assert_eq!(count, 2);
-        let entries = crate::db::read_legacy_vault(&export, &recovery).unwrap();
+        let entries = crate::legacy::db::read_legacy_vault(&export, &recovery).unwrap();
         assert_eq!(
             entries,
             vec![

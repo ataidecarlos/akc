@@ -5,6 +5,65 @@ All notable changes to akc are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.0.0-preview.1] - 2027-01-01
+
+Preview of akc 7: a local vault for one person and their AI agents. The design has not been
+reviewed from outside; do not keep your only copy of an important secret here yet.
+
+### Added
+
+- **A local vault with one password.** `akc init` makes a vault on this computer with a password
+  and a recovery code; no server, container, certificate or token is needed. `akc approve` opens a
+  project for up to 8 hours, `akc lock` ends all approvals, and `akc status` shows what is open.
+- **Secrets with history and projects.** `akc set`, `get`, `list`, `delete`, `undo`, `history` and
+  `trash`; old values are kept for 30 days (up to 20 per secret) and deleted secrets stay in the
+  trash for 30 days. `akc project add` creates projects; `.akc.toml` names a project and the
+  secrets a folder needs, and `akc run` runs a program with them while hiding their values.
+- **Agents and grants.** `akc grant` gives an agent a limited key for one project, with optional
+  write access and expiry; `akc grants`, `akc revoke`, `akc folders`, `akc activity`. A folder
+  needs the person's permission once per project, and a grant never needs an approval.
+- **Backups, restore and import.** Daily local backups plus an optional chosen folder
+  (`akc backup`, `akc backup now`, `akc backup --to FOLDER`); `akc restore FILE` checks the file
+  before replacing the vault and keeps the old one aside. `akc import` reads `.env` files and akc 6
+  exports without changing the old server.
+- **Password changes and recovery.** `akc password` changes the password; `akc password --stolen`
+  makes new keys for the vault and every project, removes grants and lists the secrets to replace
+  at their source; `akc recover` uses the recovery code.
+- **New command line, JSON and exit codes.** Plain verbs with per-command help, short three-line
+  usage errors, `akc help akc6` for the old help, `--json` documents for the main commands, and
+  documented exit codes (0 done, 1 failed, 2 wrong use, 3 needs the person, 130 cancelled) in
+  `docs/JSON.md`. `akc --help` is grouped; passwords and codes are asked for on the terminal,
+  never as arguments.
+- **Signed updates.** `akc update [--check] [--to VERSION] [--yes]` and the old `akc --update`
+  download `checksums.txt`, its minisign signature and the program; the signature is checked
+  against keys built into akc (`src/release_keys.rs`), the signed comment must name the exact
+  version, the SHA-256 must match, downloads are HTTPS-only with redirects limited to GitHub hosts,
+  and the new program file is written beside the old one only after every check passes. A failed
+  check says not to install the file by hand. `akc update --check --json` reports the current and
+  latest versions.
+- **Documents for 7.0.** `README.md` rewritten for akc 7, `SECURITY.md`, `docs/RELEASING.md`,
+  `docs/FORMAT.md`, `docs/JSON.md` and `docs/SERVER.md` (the akc 6 server guide).
+
+### Changed
+
+- Top-level help now describes akc 7; the old akc 6 help is kept under `akc help akc6`.
+- `akc backup now` and `akc backup --to` exit 1 and print `Error:` when the chosen-folder copy
+  fails.
+- Docker `latest` is published only for a full release tag (no `-`), not for every push to
+  `master`.
+
+### Unchanged for akc 6 users
+
+- The old command line still works on Windows, Linux and macOS when an akc 6 server is set up:
+  `akc NAME`, `akc NAME --set`, `akc --list`, `akc --status`, `akc --delete`, `akc --raw`,
+  `akc --json`, `akc --serve`, `--init-db`, `--import-vault`, `--export-vault` and `--rekey`, with
+  their texts and exit codes. `akc -- NAME` reaches an old secret whose name matches a new command.
+- The akc 6 server, container, API and operating notes are unchanged and moved to
+  `docs/SERVER.md`. The old `akc --update` options (`--force`, `--yes`, `--to`) stay, now with the
+  signature check.
+- akc 6 databases, exports and config files are untouched by akc 7; `akc import` can copy secrets
+  from an akc 6 export into the new vault.
+
 ## [6.0.2] - 2026-12-26
 
 Second hardening pass from the final independent review.

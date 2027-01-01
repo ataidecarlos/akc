@@ -63,6 +63,9 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $cfgDir = Join-Path $work "config"
 New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
 $env:AKC_CONFIG_DIR = $cfgDir
+$stateDir = Join-Path $work "state"
+New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+$env:AKC_STATE_DIR = $stateDir
 $token = "test-token-0123456789abcdef"
 $port = Get-Random -Minimum 20000 -Maximum 40000
 $db = Join-Path $work "akc.db"
@@ -96,7 +99,7 @@ try {
     }
 
     $r = Invoke-Akc @("--status")
-    Assert-True "status reports server and client versions" ($r.ExitCode -eq 0 -and $r.Output -match "status\s+ok" -and $r.Output -match "client\s+6\.") $r.Output
+    Assert-True "status reports server and client versions" ($r.ExitCode -eq 0 -and $r.Output -match "status\s+ok" -and $r.Output -match "client\s+7\.") $r.Output
     $r = Invoke-Akc @("--status", "--json")
     Assert-True "status --json includes client_version" ($r.ExitCode -eq 0 -and $r.Output -match '"status": "ok"' -and $r.Output -match '"client_version"') $r.Output
 
@@ -111,7 +114,7 @@ try {
     $r = Invoke-Akc @("missing_key")
     Assert-True "get of a missing key fails" ($r.ExitCode -ne 0 -and $r.Output -match "secret not found") $r.Output
     $r = Invoke-Akc @()
-    Assert-True "get with no name exits 2" ($r.ExitCode -eq 2) "$($r.ExitCode) $($r.Output)"
+    Assert-True "no arguments shows init in the new start screen" ($r.ExitCode -eq 0 -and $r.Output -match "No vault yet" -and $r.Output -match "akc init") "$($r.ExitCode) $($r.Output)"
 
     $r = Invoke-Akc @("ORDER", "--set=secret-value")
     Assert-True "--set=VALUE is rejected" ($r.ExitCode -ne 0) $r.Output
@@ -174,9 +177,9 @@ try {
     $r = Invoke-Akc @("dash", "--drop", "--yes")
     Assert-True "--drop is an alias for --delete" ($r.ExitCode -eq 0) $r.Output
 
-    $r = Invoke-Akc @("delete", "--set") -Stdin "delete-value"
+    $r = Invoke-Akc @("--set", "delete") -Stdin "delete-value"
     Assert-True "a secret may literally be named delete" ($r.ExitCode -eq 0) $r.Output
-    $r = Invoke-Akc @("delete")
+    $r = Invoke-Akc @("--", "delete")
     Assert-True "secret named delete can be fetched" ($r.ExitCode -eq 0 -and $r.Output -eq "delete-value") $r.Output
     $r = Invoke-Akc @("..")
     Assert-True "invalid dot names are rejected" ($r.ExitCode -ne 0 -and $r.Output -match "must not be") $r.Output

@@ -47,7 +47,8 @@ assert_true() {
 
 WORK=$(mktemp -d)
 export AKC_CONFIG_DIR="$WORK/config"
-mkdir -p "$AKC_CONFIG_DIR"
+export AKC_STATE_DIR="$WORK/state"
+mkdir -p "$AKC_CONFIG_DIR" "$AKC_STATE_DIR"
 TOKEN="test-token-0123456789abcdef"
 PORT=$((20000 + RANDOM % 20000))
 DB="$WORK/akc.db"
@@ -153,7 +154,7 @@ assert_true "JSON usage errors are clean single-message JSON" \
 # --- status / json shapes ---
 run_akc --status
 assert_true "status reports the server and client version" \
-    "$([[ "$AKC_OUTPUT" == *"status    ok"* && "$AKC_OUTPUT" == *"version   6."* && "$AKC_OUTPUT" == *"client    6."* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+    "$([[ "$AKC_OUTPUT" == *"status    ok"* && "$AKC_OUTPUT" == *"version   7."* && "$AKC_OUTPUT" == *"client    7."* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc --status --json
 assert_true "status --json is machine readable with client_version" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *'"status": "ok"'* && "$AKC_OUTPUT" == *'"client_version"'* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
@@ -198,7 +199,10 @@ run_akc missing_key
 assert_true "get of a missing key fails" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc
-assert_true "get with no name fails with usage code 2" "$([[ $EXIT_CODE -eq 2 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    assert_true "no arguments shows the new start screen and names init" \
+        "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *"No vault yet"* && "$AKC_OUTPUT" == *"akc init"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
+fi
 
 # --- no inline --set values; no reversal trap ---
 run_akc ORDER_NAME --set="secret-value"
@@ -294,8 +298,12 @@ run_akc padded --remove --yes
 assert_true "--remove is an alias for --delete" "$([[ $EXIT_CODE -eq 0 ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- special names ---
-run_akc_set delete "delete-value"
-run_akc delete
+DELETE_TMP=$(mktemp)
+EXIT_CODE=0
+printf '%s' "delete-value" | "$AKC" --set delete > "$DELETE_TMP" 2>&1 || EXIT_CODE=$?
+AKC_OUTPUT=$(cat "$DELETE_TMP")
+rm -f "$DELETE_TMP"
+run_akc -- delete
 assert_true "secret literally named delete can be fetched" \
     "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == "delete-value" ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc ..

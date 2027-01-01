@@ -12,8 +12,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::config::read_key_file;
-use crate::crypto::{self, KdfParams};
+use crate::legacy::config::read_key_file;
+use crate::legacy::crypto::{self, KdfParams};
 
 type HmacSha256 = Hmac<Sha256>;
 

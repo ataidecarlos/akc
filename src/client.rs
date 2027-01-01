@@ -418,11 +418,29 @@ fn configure_detached(command: &mut std::process::Command, state_dir: &Path) {
         .stderr(Stdio::null());
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and runs between fork and exec.
+        let inherited: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::c_int>().ok())
+                    .filter(|&fd| fd >= 3)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // SAFETY: setsid and fcntl are async-signal-safe and run between fork and exec.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                // Set close-on-exec rather than closing: the standard library uses its own pipe
+                // there.
+                for fd in &inherited {
+                    // SAFETY: fcntl only reads and sets fd flags; stale numbers fail and are ignored.
+                    let flags = libc::fcntl(*fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(*fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
                 }
                 Ok(())
             });

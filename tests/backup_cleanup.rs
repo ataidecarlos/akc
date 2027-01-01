@@ -173,7 +173,6 @@ fn foreign_files_links_and_hostile_names_survive_both_backup_folders() {
     let mut unix_names: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::symlink;
         let link_local = backups.join("vault-2020-01-02.akcbak");
         symlink(&target, &link_local).unwrap();
@@ -181,10 +180,15 @@ fn foreign_files_links_and_hostile_names_survive_both_backup_folders() {
         let link_chosen = chosen.path().join(format!("akc-{id8}-2020-01-02.akcbak"));
         symlink(&target, &link_chosen).unwrap();
         unix_names.push(link_chosen);
-        let hostile_bytes = std::ffi::OsString::from_vec(b"hostile-\xff.akcbak".to_vec());
-        let hostile = backups.join(hostile_bytes);
-        fs::write(&hostile, b"keep5").unwrap();
-        unix_names.push(hostile);
+        #[cfg(not(target_os = "macos"))]
+        {
+            // macOS refuses to create file names that are not valid UTF-8 (EILSEQ).
+            use std::os::unix::ffi::OsStringExt;
+            let hostile_bytes = std::ffi::OsString::from_vec(b"hostile-\xff.akcbak".to_vec());
+            let hostile = backups.join(hostile_bytes);
+            fs::write(&hostile, b"keep5").unwrap();
+            unix_names.push(hostile);
+        }
     }
     let (status, deleted) = run_password_pty(
         &env,

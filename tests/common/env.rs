@@ -223,22 +223,20 @@ impl Drop for TestEnv {
     }
 }
 
+fn pipe_reader(mut reader: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
 pub fn run_child_with_timeout(mut command: Command, timeout: Duration) -> Option<Output> {
     let mut child = command.spawn().unwrap();
-    let stdout_reader = child.stdout.take().map(|mut reader| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = reader.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut reader| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = reader.read_to_end(&mut bytes);
-            bytes
-        })
-    });
+    let stdout_reader = child.stdout.take().map(pipe_reader);
+    let stderr_reader = child.stderr.take().map(pipe_reader);
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait().unwrap() {
@@ -251,12 +249,18 @@ pub fn run_child_with_timeout(mut command: Command, timeout: Duration) -> Option
             None => thread::sleep(Duration::from_millis(10)),
         }
     };
-    let stdout = stdout_reader
-        .map(|reader| reader.join().unwrap())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .map(|reader| reader.join().unwrap())
-        .unwrap_or_default();
+    let read_pipe = |reader: Option<std::sync::mpsc::Receiver<Vec<u8>>>, name: &str| -> Vec<u8> {
+        let Some(reader) = reader else {
+            return Vec::new();
+        };
+        reader
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!("the child ended but its {name} pipe stayed open for 5 seconds")
+            })
+    };
+    let stdout = read_pipe(stdout_reader, "stdout");
+    let stderr = read_pipe(stderr_reader, "stderr");
     Some(Output {
         status,
         stdout,

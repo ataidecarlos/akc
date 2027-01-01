@@ -519,8 +519,9 @@ fn hostile_names_and_paths_are_escaped() {
     assert!(!text.contains('\u{202e}'), "{text}");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
+// macOS refuses to create folder names that are not valid UTF-8 (EILSEQ).
 fn non_unicode_folder_path_is_refused_clearly() {
     use std::os::unix::ffi::OsStringExt;
     let env = TestEnv::new();

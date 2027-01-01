@@ -444,7 +444,16 @@ fn write_all_until(stream: &mut Stream, frame: &[u8], deadline: Instant) -> io::
         #[cfg(unix)]
         {
             let remaining = (deadline - now).max(Duration::from_millis(1));
-            stream.set_send_timeout(Some(remaining))?;
+            let timeout = stream.set_send_timeout(Some(remaining));
+            #[cfg(target_os = "macos")]
+            // macOS returns EINVAL from setsockopt once the peer has closed.
+            let timeout = match timeout {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                }
+                other => other,
+            };
+            timeout?;
         }
         #[cfg(windows)]
         let end = (written + 512).min(frame.len());
@@ -532,7 +541,16 @@ fn read_exact_until(stream: &mut Stream, mut buf: &mut [u8], deadline: Instant) 
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "idle connection"));
             }
             let remaining = (deadline - now).max(Duration::from_millis(1));
-            stream.set_recv_timeout(Some(remaining))?;
+            let timeout = stream.set_recv_timeout(Some(remaining));
+            #[cfg(target_os = "macos")]
+            // macOS returns EINVAL from setsockopt once the peer has closed, even when its
+            // answer is still waiting. The read then returns those bytes or end of file and
+            // cannot block.
+            let timeout = match timeout {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+                other => other,
+            };
+            timeout?;
             match stream.read(buf) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -616,6 +634,36 @@ mod tests {
             "{error}"
         );
         assert!(check_socket_path(Path::new("/tmp/akc")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_waiting_after_peer_closed_is_still_read() {
+        use interprocess::local_socket::traits::Listener as _;
+        use interprocess::local_socket::{GenericFilePath, ToFsName};
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = dir.path().join(SOCKET_FILE);
+        let name = name.to_fs_name::<GenericFilePath>().unwrap().into_owned();
+        let listener = ListenerOptions::new()
+            .name(name)
+            .reclaim_name(false)
+            .create_sync()
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            write_frame(&mut stream, b"answer").unwrap();
+            drop(stream);
+        });
+        let mut client = connect(dir.path()).unwrap();
+        server.join().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let frame = read_frame(&mut client, Duration::from_secs(5)).unwrap();
+        assert_eq!(&frame[..], b"answer");
+        let started = Instant::now();
+        let error = read_frame(&mut client, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(windows)]

@@ -119,7 +119,7 @@ fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
             })?;
             continue;
         }
-        if used % pid_size != 0 {
+        if !used.is_multiple_of(pid_size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected process list size",
@@ -155,7 +155,7 @@ fn read_process(pid: libc::pid_t) -> io::Result<Option<ProcessIdentity>> {
             pid,
             start_sec: info.pbi_start_tvsec,
             start_usec: info.pbi_start_tvusec,
-            uid: info.pbi_uid as u32,
+            uid: info.pbi_uid,
             name: process_name(&info.pbi_comm),
         }));
     }
@@ -163,7 +163,7 @@ fn read_process(pid: libc::pid_t) -> io::Result<Option<ProcessIdentity>> {
     if error.raw_os_error() == Some(libc::ESRCH) {
         return Ok(None);
     }
-    if returned < 0 || returned == 0 {
+    if returned <= 0 {
         return Err(error);
     }
     Err(io::Error::new(

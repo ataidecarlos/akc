@@ -44,16 +44,9 @@ pub fn fake_bind(env: &TestEnv) -> interprocess::local_socket::Listener {
     }
     #[cfg(windows)]
     {
-        use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
-        let name = akc::ipc::endpoint_name(env.path())
-            .to_ns_name::<GenericNamespaced>()
-            .unwrap()
-            .into_owned();
-        ListenerOptions::new()
-            .name(name)
-            .reclaim_name(false)
-            .create_sync()
-            .unwrap()
+        // akc's own bind sets the pipe owner. Without it, a test run as administrator gets a pipe
+        // owned by the Administrators group, which akc rightly refuses.
+        akc::ipc::bind(env.path()).unwrap()
     }
 }
 

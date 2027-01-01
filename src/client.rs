@@ -217,6 +217,7 @@ fn wait_daemon_lock_released(state_dir: &Path, timeout: Duration) -> io::Result<
 /// process has ended (or reported that it stays because failed password attempts are counted).
 pub fn lock(state_dir: &Path) -> Result<LockResult, ClientError> {
     state::ensure_state_dir(state_dir)?;
+    ipc::check_socket_path(state_dir)?;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(stream) = connect_existing(state_dir) {
@@ -295,6 +296,7 @@ fn send_lock(
 fn connect_with_autostart(
     state_dir: &Path,
 ) -> Result<interprocess::local_socket::Stream, ClientError> {
+    ipc::check_socket_path(state_dir)?;
     if let Ok(stream) = ipc::connect(state_dir) {
         ipc::verify_peer(&stream)?;
         return Ok(stream);
@@ -319,6 +321,7 @@ fn connect_with_autostart(
 fn connect_with_autostart(
     state_dir: &Path,
 ) -> Result<interprocess::local_socket::Stream, ClientError> {
+    ipc::check_socket_path(state_dir)?;
     let deadline = Instant::now() + START_TIMEOUT;
     let mut next_spawn = Instant::now();
     loop {

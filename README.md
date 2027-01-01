@@ -17,18 +17,21 @@ Download the file for your computer from the [releases page](https://github.com/
 | `akc-windows-aarch64.exe` | Windows ARM64 |
 | `akc-linux-x86_64` | Linux x64 (static) |
 | `akc-linux-aarch64` | Linux ARM64 (static) |
-| `akc-macos-aarch64` | macOS ARM64 (only the akc 6 commands) |
+| `akc-macos-aarch64` | macOS (Apple Silicon) |
 
-On macOS only the akc 6 commands work (`akc help akc6`); the new commands say they are not available there yet.
+**Limit:** Each computer has its own vault; there is no sync yet.
 
-Each release has a `checksums.txt`. Its minisign (Ed25519) signature is checked by `akc update` against the public keys in `src/release_keys.rs`; the signed comment names the version, so an old release cannot be offered as a new one. You can check a download yourself with [minisign](https://jedisct1.github.io/minisign/):
+Preview 1 is not signed with a minisign key. To check a download, compare its SHA-256 with `checksums.txt` and run:
 
 ```text
-minisign -Vm checksums.txt -P <public key from src/release_keys.rs>
-sha256sum -c checksums.txt --ignore-missing
+gh attestation verify FILE --repo ataidecarlos/akc
 ```
 
-`akc update --check` tells you whether a newer release exists, and `akc update` installs it after checking the signature. `akc --update` keeps the old options. A preview is not offered by `akc update`; get the next preview from the releases page.
+A build without release keys refuses `akc update`; get the next preview from the releases page. Later releases are signed, and `akc update` checks the minisign (Ed25519) signature of `checksums.txt` against the public keys in `src/release_keys.rs`; the signed comment names the version, so an old release cannot be offered as a new one. A preview is not offered by `akc update`.
+
+On macOS, a file downloaded with a browser is blocked because it is not signed by Apple. Download with `curl -LO`, or run `xattr -d com.apple.quarantine akc-macos-aarch64`, then `chmod +x akc-macos-aarch64`.
+
+`akc update --check` tells you whether a newer release exists, and `akc update` installs it after checking the signature. `akc --update` keeps the old options.
 
 ## First minute
 

@@ -11,6 +11,7 @@ cd "$PROJECT_ROOT"
 CANDIDATES=(
     "target/x86_64-unknown-linux-musl/release/akc"
     "target/aarch64-unknown-linux-musl/release/akc"
+    "target/aarch64-apple-darwin/release/akc"
     "target/release/akc"
     "target/release/akc.exe"
     "target/debug/akc"
@@ -199,10 +200,8 @@ run_akc missing_key
 assert_true "get of a missing key fails" \
     "$([[ $EXIT_CODE -ne 0 && "$AKC_OUTPUT" == *"secret not found"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 run_akc
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    assert_true "no arguments shows the new start screen and names init" \
-        "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *"No vault yet"* && "$AKC_OUTPUT" == *"akc init"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
-fi
+assert_true "no arguments shows the new start screen and names init" \
+    "$([[ $EXIT_CODE -eq 0 && "$AKC_OUTPUT" == *"No vault yet"* && "$AKC_OUTPUT" == *"akc init"* ]] && echo 0 || echo 1)" "$AKC_OUTPUT"
 
 # --- no inline --set values; no reversal trap ---
 run_akc ORDER_NAME --set="secret-value"

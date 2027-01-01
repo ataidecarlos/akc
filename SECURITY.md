@@ -10,6 +10,11 @@ vulnerability. There is no e-mail address for reports.
 
 Fixes go into the newest akc 7 release, previews included. No further akc 6 releases are planned.
 
+The first preview, `7.0.0-preview.1`, is published without a minisign signature; check a download
+with `checksums.txt` and `gh attestation verify FILE --repo ataidecarlos/akc`. Its build has no
+release keys, so `akc update` refuses to install anything. The promise below is unchanged: a build
+with release keys never accepts an update without a valid signature for the exact version.
+
 ## What counts
 
 Please report anything that breaks the promises in [docs/SECURITY_DESIGN.md](docs/SECURITY_DESIGN.md)

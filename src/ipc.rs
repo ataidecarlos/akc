@@ -167,6 +167,11 @@ fn current_uid() -> u32 {
 }
 
 #[cfg(windows)]
+pub fn check_socket_path(_state_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn bind(state_dir: &Path) -> io::Result<Listener> {
     use interprocess::local_socket::{GenericNamespaced, ToNsName};
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
@@ -183,8 +188,26 @@ pub fn bind(state_dir: &Path) -> io::Result<Listener> {
 }
 
 #[cfg(unix)]
+pub fn check_socket_path(state_dir: &Path) -> io::Result<()> {
+    // sun_path is 104 bytes on macOS and 108 on Linux, including the terminating NUL.
+    const LIMIT: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let path = state_dir.join(SOCKET_FILE);
+    if path.as_os_str().as_encoded_bytes().len() >= LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the state folder path is too long for the background process socket (limit is {LIMIT} bytes); use a shorter path or set AKC_STATE_DIR"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn bind(state_dir: &Path) -> io::Result<Listener> {
     use interprocess::local_socket::{GenericFilePath, ToFsName};
+
+    check_socket_path(state_dir)?;
 
     struct UmaskGuard(libc::mode_t);
     impl Drop for UmaskGuard {
@@ -260,6 +283,7 @@ pub fn connect(state_dir: &Path) -> io::Result<Stream> {
 pub fn connect(state_dir: &Path) -> io::Result<Stream> {
     use interprocess::local_socket::{GenericFilePath, ToFsName};
 
+    check_socket_path(state_dir)?;
     let path = state_dir.join(SOCKET_FILE);
     let name = path.to_fs_name::<GenericFilePath>()?.into_owned();
     ConnectOptions::new().name(name).connect_sync()
@@ -580,6 +604,18 @@ mod tests {
         assert!(!uid_allowed(1000, Some(1001)));
         assert!(!uid_allowed(0, Some(1000)));
         assert!(!uid_allowed(1000, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn too_long_state_folder_path_is_named() {
+        let long = Path::new("/tmp").join("x".repeat(200));
+        let error = check_socket_path(&long).unwrap_err();
+        assert!(
+            error.to_string().contains("state folder path is too long"),
+            "{error}"
+        );
+        assert!(check_socket_path(Path::new("/tmp/akc")).is_ok());
     }
 
     #[cfg(windows)]

@@ -75,13 +75,13 @@ pub fn command_words() -> Vec<String> {
 /// answered with the new unknown-command message because no akc 6 server is set up.
 pub fn is_new_command(args: &[OsString]) -> bool {
     let Some(first) = args.first() else {
-        return !cfg!(target_os = "macos");
+        return true;
     };
     let Some(first) = first.to_str() else {
         return false;
     };
     if matches!(first, "--help" | "-h" | "help") {
-        return !cfg!(target_os = "macos");
+        return true;
     }
     if first == "--grant" || first.starts_with("--grant=") {
         return true;

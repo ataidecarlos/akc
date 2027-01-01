@@ -133,7 +133,10 @@ recovery key directly with `akc v1 recovery key`; the Stage 2 server login split
 - **Locking the screen does not end it**, so agents keep working while you are at lunch. Opening the whole
   vault or changing grants always needs you again.
 - **Neither does sleep, a break or a closed SSH session.** The approval lasts for its full time. On Linux, signing
-  out of the last session, SSH included, still counts as sign-out.
+  out of the last session, SSH included, still counts as sign-out. On macOS, signing out of the desktop
+  ends it: the background process watches the user's `loginwindow` process, which runs during screen lock,
+  sleep and fast user switching, and ends approvals when that process exits. An SSH-only session with no
+  `loginwindow` process is not watched, as on Linux without a `/run/user/<uid>` folder.
 - `approve --for` can make an approval shorter than 8 hours, never longer.
 - An agent that needs approval gets a clear "waiting for approval" result. You approve by running
   `akc approve` in any terminal and typing your password. Windows Hello and Touch ID are deferred.
@@ -170,6 +173,9 @@ These came out of the approval prototype.
 - **The activity log notices outside changes while the background process runs**, but a cut or replacement while no akc background process is running cannot be seen.
 - **On Linux it runs under the user's systemd manager.** Started inside a login session, it would keep that session
   open and approvals would survive sign-out. Without systemd, or with lingering enabled, they still do.
+- **On macOS it runs as a detached process** and checks every 5 seconds that the same `loginwindow`
+  process (pid, start time, user id and name) is still there; when it ends, approvals end and the
+  process exits. If no `loginwindow` process belongs to the user at startup, nothing is watched.
 - **Expiry uses two clocks** and takes the earlier one, so sleep or a changed clock cannot extend an approval.
 - **Delays after wrong passwords are a courtesy.** A program running as you can restart the process, or copy the
   vault and guess elsewhere. The strength of the password is the real defence. Once a full wait has passed,
@@ -232,9 +238,14 @@ of the vault can still open that copy, which is why the stolen path replaces eve
 
 ### Release signing (7.0.0-preview.1)
 
-- `akc update` and `akc --update` verify `checksums.txt.minisig` with minisign-verify against the Ed25519
-  public keys built into the running program (`src/release_keys.rs`, empty until the keys are made; an
-  empty list refuses to install). Only the prehashed form is accepted (`allow_legacy = false`).
+- The first preview, `7.0.0-preview.1`, is published without a minisign signature and its build has
+  no release keys. Check that download against `checksums.txt` and with
+  `gh attestation verify FILE --repo ataidecarlos/akc`. A build without release keys refuses `akc update`;
+  get the next preview from the releases page.
+- A build with release keys makes `akc update` and `akc --update` verify `checksums.txt.minisig` with
+  minisign-verify against the Ed25519 public keys built into the running program
+  (`src/release_keys.rs`; an empty list refuses to install). Only the prehashed form is accepted
+  (`allow_legacy = false`).
 - The signed trusted comment must be exactly `akc v<version>` for the version being installed, and the
   SHA-256 of the downloaded program must match the signed `checksums.txt`. Without `--to`, an older
   version is never installed even if a signature is valid.
@@ -244,10 +255,13 @@ of the vault can still open that copy, which is why the stolen path replaces eve
   program file is created; it is created owner-only in the same folder, flushed, and renamed into
   place. There is no option or environment variable that changes keys, addresses, or skips the checks.
 - The release workflow builds on GitHub and makes a draft release only, with build provenance attestations
-  and no permission to publish or mark latest. The maintainer signs and publishes from their computer with
-  `scripts/sign-release.ps1` and a minisign secret key GitHub never sees. `docs/RELEASING.md` covers keys,
-  loss and theft. Old akc 6 programs get 7.0.0 through their own `--update`, which checks only the
-  checksum; from then on signatures are checked.
+  and no permission to publish or mark latest. For a full version tag (no `-`), the workflow checks
+  that `src/release_keys.rs` has a public key; a preview tag with `-` may be built with no key. The
+  maintainer signs and publishes signed releases from their computer with `scripts/sign-release.ps1`
+  and a minisign secret key GitHub never sees; an unsigned preview is checked and published by hand
+  after the checks. `docs/RELEASING.md` covers keys, loss and theft. Old akc 6 programs get
+  7.0.0 through their own `--update`, which checks only the checksum; from then on signatures are
+  checked when the build has release keys.
 
 ### Moving from akc 6
 
@@ -267,7 +281,7 @@ These passed in the prototypes and are now in `7.0.0-preview.1`; the remaining p
 | Question | Pass condition | Result |
 |---|---|---|
 | Can an agent approve itself? **Not without the password, on both systems**. A real second user account is untested | No, on Windows and Linux ARM64, without the password | Passed; approvals are built |
-| Can one background process serve every terminal? **Yes, and it survives closing the terminal that started it.** Sign-out ends it on Debian 13 x64 with systemd, about 12 seconds after the last session closes. Desktop sign-out and restart end it on Windows 11 x64. Sleep is untested | Survives sleep, and stops at sign-out | Passed except sleep is untested; sign-out watcher is built |
+| Can one background process serve every terminal? **Yes, and it survives closing the terminal that started it.** Sign-out ends it on Debian 13 x64 with systemd, about 12 seconds after the last session closes. Desktop sign-out and restart end it on Windows 11 x64; on macOS the watcher follows the user's `loginwindow` process. Sleep is untested | Survives sleep, and stops at sign-out | Passed except sleep is untested; sign-out watcher is built (real macOS sign-out is untested) |
 | Is password hashing quick enough in a browser? **Yes on a fast ARM64 laptop: about 0.3 seconds**. Slower laptops and phones are untested | Under 2 seconds on an ordinary laptop | Passed for the test laptop; no browser vault is built yet |
 
 ### Still to design

@@ -1,7 +1,9 @@
 # Releasing akc
 
 Releases are built on GitHub, but the list of checksums is signed on the maintainer's computer with
-a minisign key that GitHub never sees. The workflow only makes a draft; the signing script publishes it.
+a minisign key that GitHub never sees. The workflow only makes a draft; for a signed release the
+signing script publishes it. An unsigned preview, such as `7.0.0-preview.1`, is published by hand
+after the checks below.
 
 ## The two keys
 
@@ -26,11 +28,18 @@ in a safe place. Never put a real secret key in a test or in this repository.
 1. Change the version in `Cargo.toml` and add the section to `CHANGELOG.md`.
 2. Commit, push and push the tag `vX.Y.Z`. Only a tag starts the release workflow; if a run
    fails, start it again with GitHub's "Re-run jobs".
-3. The workflow checks that the tag is `v` plus the version in `Cargo.toml` and that
-   `src/release_keys.rs` has a key. On every platform it runs fmt, clippy and the tests, builds
-   the five assets, attests their build provenance, and uploads them with `checksums.txt` to a
-   **draft** release. It never publishes and never marks a release as latest.
-4. Run the signing script from the repository root:
+3. The workflow checks that the tag is `v` plus the version in `Cargo.toml` and, for a full
+   version tag (no `-`), that `src/release_keys.rs` has a key. A preview tag with `-` may be built
+   with no release key. On every platform it runs fmt, clippy and the tests, builds the five
+   assets, attests their build provenance, and uploads them with `checksums.txt` to a **draft**
+   release. It never publishes and never marks a release as latest.
+4. For an unsigned preview with no release key, check the draft yourself: the five assets,
+   `checksums.txt` hashes and `gh attestation verify` for each program, then publish the draft by
+   hand as a prerelease from the GitHub releases page (or `gh release edit vX.Y.Z --draft=false
+   --prerelease --latest=false`). Do not run the signing script for it, and leave the release unsigned in the
+   notes so users know to check `checksums.txt` and the attestations. A build made without release
+   keys refuses `akc update`.
+5. For a signed release, run the signing script from the repository root:
 
    ```text
    pwsh scripts/sign-release.ps1 -Tag vX.Y.Z -SecretKey D:\akc-release-1.key
@@ -38,7 +47,7 @@ in a safe place. Never put a real secret key in a test or in this repository.
 
    It needs `gh` (GitHub CLI) and `minisign`:
    `winget install GitHub.cli jedisct1.minisign`.
-5. The script takes the commit from the local tag and stops if the local tag is missing or differs
+6. The script takes the commit from the local tag and stops if the local tag is missing or differs
    from the commit on GitHub, or if `src/release_keys.rs` has local changes against that commit:
    the signature says "this was built from the code on my computer", so the tag, the commit and
    the key list must match. It checks the draft files: exactly the five assets and `checksums.txt`,

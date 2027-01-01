@@ -61,6 +61,9 @@ fn backup_local_chosen_delete_forever_and_restore_work() {
     );
 
     let chosen_arg = chosen.path().to_str().unwrap();
+    // akc prints the resolved path; the temporary folder can be a link (macOS) or a short name
+    // (Windows), so compare its unique last part.
+    let chosen_name = chosen.path().file_name().unwrap().to_str().unwrap();
     let to = env.run(&["backup", "--to", chosen_arg]);
     assert!(to.status.success(), "{:?}", to.stderr);
     let chosen_files: Vec<PathBuf> = fs::read_dir(chosen.path())
@@ -95,7 +98,7 @@ fn backup_local_chosen_delete_forever_and_restore_work() {
     assert!(status.success(), "{deleted}");
     assert!(deleted.contains("from the working vault"), "{deleted}");
     assert!(
-        deleted.contains(chosen_arg) && deleted.contains("still hold the deleted secret"),
+        deleted.contains(chosen_name) && deleted.contains("still hold the deleted secret"),
         "{deleted}"
     );
     let vault_after_delete = fs::read(env.path().join("vault.bin")).unwrap();

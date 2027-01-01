@@ -29,15 +29,7 @@ fn main() {
     }));
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if akc::cli::is_new_command(&args) {
-        #[cfg(target_os = "macos")]
-        {
-            eprintln!("Error: the new commands are not available on macOS yet.");
-            std::process::exit(1);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            std::process::exit(akc::cli::run());
-        }
+        std::process::exit(akc::cli::run());
     } else {
         std::process::exit(akc::legacy::cli::run_cli());
     }

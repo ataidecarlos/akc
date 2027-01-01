@@ -34,13 +34,18 @@ reviewed from outside; do not keep your only copy of an important secret here ye
   documented exit codes (0 done, 1 failed, 2 wrong use, 3 needs the person, 130 cancelled) in
   `docs/JSON.md`. `akc --help` is grouped; passwords and codes are asked for on the terminal,
   never as arguments.
-- **Signed updates.** `akc update [--check] [--to VERSION] [--yes]` and the old `akc --update`
+- **macOS (Apple Silicon).** The new commands work on macOS, and sign-out ends approvals when the
+  user's `loginwindow` process exits; screen lock, sleep and fast user switching keep them.
+- **Signed updates, except the first preview.** `akc update [--check] [--to VERSION] [--yes]` and the old `akc --update`
   download `checksums.txt`, its minisign signature and the program; the signature is checked
   against keys built into akc (`src/release_keys.rs`), the signed comment must name the exact
   version, the SHA-256 must match, downloads are HTTPS-only with redirects limited to GitHub hosts,
   and the new program file is written beside the old one only after every check passes. A failed
   check says not to install the file by hand. `akc update --check --json` reports the current and
-  latest versions.
+  latest versions. `7.0.0-preview.1` is published without a signature and its build has no release
+  keys, so it refuses `akc update`; check that download with `checksums.txt` and
+  `gh attestation verify FILE --repo ataidecarlos/akc`, and get the next preview from the releases
+  page.
 - **Documents for 7.0.** `README.md` rewritten for akc 7, `SECURITY.md`, `docs/RELEASING.md`,
   `docs/FORMAT.md`, `docs/JSON.md` and `docs/SERVER.md` (the akc 6 server guide).
 

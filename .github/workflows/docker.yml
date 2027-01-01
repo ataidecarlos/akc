@@ -30,6 +30,9 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/akc
+          # Without this the action adds `latest` to every tag, previews included.
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch
             type=ref,event=tag
